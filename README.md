@@ -14,7 +14,7 @@ You need an Apple silicon Mac and [Homebrew](https://brew.sh). Origo is built an
 
 ```bash
 brew tap owenlol12/origo https://github.com/owenlol12/origo
-brew install origo
+brew install owenlol12/origo/origo
 origo
 ```
 
@@ -24,7 +24,7 @@ To keep it in your Applications folder too:
 ln -sfn "$(brew --prefix)/opt/origo/Origo.app" /Applications/Origo.app
 ```
 
-Homebrew builds the app on your Mac, which takes about a minute.
+Homebrew builds the app on your Mac, which takes about a minute. The full name on the second line tells Homebrew to trust this one formula.
 
 ## What it does
 

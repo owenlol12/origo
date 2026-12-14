@@ -1,5 +1,6 @@
 # Homebrew formula for Origo. This repository is its own tap:
 #   brew tap owenlol12/origo https://github.com/owenlol12/origo
+#   brew install owenlol12/origo/origo
 # packaging/release.sh updates url and sha256. packaging/install.sh swaps in the code on this Mac instead.
 class Origo < Formula
   desc "Save links or convert files in the exact video, audio or image format you need"
