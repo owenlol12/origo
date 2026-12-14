@@ -1,0 +1,7 @@
+line-length = 130
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "PIE"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E501", "B905"]  # ffmpeg commands and tables read better on one line

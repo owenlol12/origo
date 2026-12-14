@@ -1,0 +1,9 @@
+# Python packages aren't listed, because Formula/origo.rb pins the same versions and both must change together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
