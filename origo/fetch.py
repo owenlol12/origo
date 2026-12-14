@@ -21,7 +21,6 @@ APPLE_EXTS = ("heic", "heif", "svg", "psd", "jp2", "jxl", "ico", "icns", "tga", 
               "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw")
 GALLERY_LIMIT = 50
 LOGIN_RE = re.compile(r"log ?in|sign in|cookies|authenticat|authoriz|private|AuthRequired", re.I)
-
 OFFLINE_RE = re.compile(r"Failed to resolve|nodename nor servname|NameResolutionError|Network is unreachable", re.I)
 
 
@@ -39,7 +38,7 @@ def _ytdlp(*args, browser=None):
 
 def friendly(lines, fmt_id=None, browser=None):
     """Turn a tool's last error into something worth reading."""
-    text = next((l for l in reversed(lines) if "error" in l.lower()), "")
+    text = next((x for x in reversed(lines) if "error" in x.lower()), "")
     if fmt_id and "Requested format is not available" in text:
         return f"That link has no {FORMATS[fmt_id]['kind']} to download."
     text = re.sub(r"^.*?ERROR:\s*|^\[[^\]]+\]\[error\]\s*", "", text)
@@ -56,9 +55,10 @@ def list_items(url, everything, browser=None):
     if not everything:
         return [url]
     _, lines = tools.run(_ytdlp("--flat-playlist", "-J", "--yes-playlist", "--", url, browser=browser))
-    data = next((l for l in reversed(lines) if l.startswith("{")), None)
+    data = next((x for x in reversed(lines) if x.startswith("{")), None)
     if not data:
         raise MediaError(friendly(lines, browser=browser))
+
     def links(entries):
         for e in entries or []:
             if e and e.get("entries") is not None:  # a channel holds its videos, live streams and shorts as separate lists
@@ -98,7 +98,7 @@ def stream(url, fmt_id, tmp, opts, browser=None, on_title=lambda t: None, on_pro
     code, log = tools.run(cmd, line)
     files = [p for p in tmp.glob("media.*") if not p.name.endswith((".info.json", ".part", ".ytdl")) and not _is_image(p)]
     if code or not files:
-        if any("is_live" in l for l in log):
+        if any("is_live" in x for x in log):
             raise MediaError("That's a live stream. Try again when it has finished.")
         raise MediaError(friendly(log, fmt_id, browser))
     info_file = tmp / "media.info.json"
@@ -168,7 +168,7 @@ def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: No
                "--no-simulate", "--print", "ORIGO-T %(title)s", "--", url, browser=browser))
     cover = next((p for p in tmp.glob("cover.*") if _is_image(p)), None)
     if cover:
-        title = next((l[8:] for l in log if l.startswith("ORIGO-T ")), "cover")
+        title = next((x[8:] for x in log if x.startswith("ORIGO-T ")), "cover")
         return [(cover, title)], "This is a video page, so Origo saved its cover image."
     why = friendly(log, browser=browser)
     raise MediaError(why if why.startswith(("Can't reach", "This site wants")) else "Couldn't find an image at that link.")

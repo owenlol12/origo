@@ -1,4 +1,5 @@
 """The queue: one job per link or file."""
+import contextlib
 import json
 import os
 import re
@@ -25,10 +26,13 @@ READY = threading.Event()  # cleared while the downloaders are being updated, so
 READY.set()
 _history = None  # where finished jobs are kept between launches. Unset in tests.
 _covers = Path(COVERS.name)
+_cleared = set()  # folders already checked for leftovers
 changed = lambda: None  # noqa: E731 - the app sets this to hear when a job starts or ends
 POOL = ThreadPoolExecutor(max_workers=3)
 ENCODER = threading.Lock()  # video encodes run one at a time; they share one hardware encoder
 
+
+# ---------- files and folders ----------
 
 def safe_name(text, limit=150):
     """A title as a filename: readable, no path separators, not hidden, at most `limit` bytes."""
@@ -51,17 +55,82 @@ def save_as(src, folder, name, ext):
             n += 1
 
 
+@contextlib.contextmanager
+def workspace(out_dir):
+    """A hidden working folder beside the output, so the final move is instant and nothing half-done shows."""
+    path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=out_dir))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def size(n):
+    """Bytes as Finder shows them."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def clear_leftovers(out_dir):
+    """Delete working folders from an Origo that crashed or was force quit. Each name holds its process id.
+
+    This runs with the first job in a folder, not when Origo opens, so macOS only asks about Downloads once it's needed.
+    """
+    with LOCK:
+        if out_dir in _cleared:
+            return
+        _cleared.add(out_dir)
+    for folder in [*Path(out_dir).glob(".origo-*"), *Path(tempfile.gettempdir()).glob("origo-covers-*")]:
+        pid = re.match(r"\.?origo-(?:covers-)?(\d+)-", folder.name)
+        if pid and folder.is_dir() and not folder.is_symlink() and not _alive(int(pid[1])):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def kind_of(path):
+    """What a local file is: folder, pdf, document, image or media."""
+    ext = path.suffix[1:].lower()
+    if path.is_dir() and ext != "rtfd":
+        return "folder"
+    if ext == "pdf":
+        return "pdf"
+    if ext in docs.DOC_EXTS or ext in docs.OTHER_APPS:
+        return "document"
+    return "image" if ext in fetch.IMAGE_EXTS or ext in fetch.APPLE_EXTS else "media"
+
+
+WRONG_KIND = {"folder": "That's a folder. Pick Zip, or add the files inside it.",
+              "document": "That's a document. Pick Document or Zip.",
+              "pdf": "That's a PDF. Pick Document, Image or Zip.",
+              "image": "That's an image. Pick Image or Zip.",
+              "media": "That isn't {}. Pick Video, Audio or Zip."}
+
+
+# ---------- the queue ----------
+
 def submit(source, fmt_id, out_dir, opts, everything=False, browser=None):
     """Queue a link, a local file given as a Path, or a list of Paths to put together in one file."""
     job_id = uuid.uuid4().hex[:8]
     local = not isinstance(source, str)
     title = "" if not local else source.name if isinstance(source, Path) else f"{len(source)} items"
     with LOCK:
-        JOBS[job_id] = {"url": "" if local else source, "title": title, "kind": FORMATS[fmt_id]["kind"],
-                        "label": label(fmt_id, opts), "status": "queued",
-                        "progress": 0, "files": [], "error": "", "note": "", "cover": 0, "offers": [], "speed": "", "left": 0,
-                        "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local, "format": fmt_id, "dir": out_dir,
-                                    "opts": opts, "everything": everything}}
+        JOBS[job_id] = {
+            "url": "" if local else source, "title": title, "kind": FORMATS[fmt_id]["kind"], "label": label(fmt_id, opts),
+            "status": "queued", "progress": 0, "speed": "", "left": 0, "cover": 0,
+            "files": [], "error": "", "note": "", "offers": [],
+            "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local,
+                        "format": fmt_id, "dir": out_dir, "opts": opts, "everything": everything}}
     changed()
     POOL.submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
     return job_id
@@ -118,6 +187,8 @@ def remove(ids):
     save_history()
 
 
+# ---------- history ----------
+
 def open_history(folder):
     """Bring back the finished jobs of earlier launches, and keep new ones in this folder."""
     global _history, _covers
@@ -146,6 +217,8 @@ def save_history():
         os.replace(part, _history)
 
 
+# ---------- stopping ----------
+
 def cancel(job_id):
     """Stop a job. Files it already finished stay in the folder."""
     with LOCK:
@@ -158,37 +231,9 @@ def cancel(job_id):
     changed()
 
 
-_cleared = set()  # folders already checked for leftovers
-
-
 def active():
     with LOCK:
         return sum(j["status"] not in ENDED for j in JOBS.values())
-
-
-def clear_leftovers(out_dir):
-    """Delete working folders from an Origo that crashed or was force quit. Each name holds its process id.
-
-    This runs with the first job in a folder, not when Origo opens, so macOS only asks about Downloads once it's needed.
-    """
-    with LOCK:
-        if out_dir in _cleared:
-            return
-        _cleared.add(out_dir)
-    for folder in [*Path(out_dir).glob(".origo-*"), *Path(tempfile.gettempdir()).glob("origo-covers-*")]:
-        pid = re.match(r"\.?origo-(?:covers-)?(\d+)-", folder.name)
-        if pid and folder.is_dir() and not folder.is_symlink() and not _alive(int(pid[1])):
-            shutil.rmtree(folder, ignore_errors=True)
-
-
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 
 
 def shut_down():
@@ -200,6 +245,8 @@ def shut_down():
     save_history()
     COVERS.cleanup()
 
+
+# ---------- what a job shows ----------
 
 def update(job_id, **kw):
     with LOCK:
@@ -244,6 +291,8 @@ def file_path(job_id, index):
         path = Path(files[index]["path"]) if 0 <= index < len(files) else None
     return path if path and path.is_file() else None
 
+
+# ---------- running a job ----------
 
 def run(job_id, source, fmt_id, out_dir, opts, everything, browser):
     tools.begin()
@@ -301,22 +350,7 @@ def pause_if_idle():
         return True
 
 
-def workspace(out_dir):
-    """A hidden working folder beside the output, so the final move is instant and nothing half-done shows."""
-    return _Workspace(out_dir)
-
-
-class _Workspace:
-    def __init__(self, out_dir):
-        self.out_dir = out_dir
-
-    def __enter__(self):
-        self.path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=self.out_dir))
-        return self.path
-
-    def __exit__(self, *exc):
-        shutil.rmtree(self.path, ignore_errors=True)
-
+# ---------- links ----------
 
 def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
     update(job_id, status="downloading")
@@ -343,11 +377,11 @@ def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
 
 def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser):
     update(job_id, status="downloading", progress=0)
-    src, info = fetch.stream(url, fmt_id, tmp, opts, browser,
-                             on_title=lambda t: update(job_id, title=t),
-                             on_progress=lambda p, speed, left: update(job_id, progress=p, left=round(left),
-                                                                                        speed=f"{size(speed)}/s" if speed else ""),
-                             on_cover=lambda p: set_cover(job_id, p))
+
+    def progress(done, speed, left):
+        update(job_id, progress=done, speed=f"{size(speed)}/s" if speed else "", left=round(left))
+    src, info = fetch.stream(url, fmt_id, tmp, opts, browser, on_progress=progress,
+                             on_title=lambda t: update(job_id, title=t), on_cover=lambda p: set_cover(job_id, p))
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
             "date": info.get("upload_date"), "comment": info.get("webpage_url") or url}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
@@ -383,31 +417,36 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
     add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source)
     channels = max(channels, (probed["audio"] or {}).get("channels", 0))
     if channels > 2 and not opts.get("surround") and fmt_id != "mp3":
-        add_offer(job_id, "surround", f"Saved in stereo. The source also has {media.CHANNELS.get(channels, 'surround')}.", "Save in surround")
+        add_offer(job_id, "surround", f"Saved in stereo. The source also has {media.CHANNELS.get(channels, 'surround')}.",
+                  "Save in surround")
     v = probed["video"]
     if f["kind"] == "video" and want and min(v["width"], v["height"]) < want:
         return f"The closest size without enlarging is {min(v['width'], v['height'])}p."
     return ""
 
 
-def kind_of(path):
-    """What a local file is: folder, pdf, document, image or media."""
-    ext = path.suffix[1:].lower()
-    if path.is_dir() and ext != "rtfd":
-        return "folder"
-    if ext == "pdf":
-        return "pdf"
-    if ext in docs.DOC_EXTS or ext in docs.OTHER_APPS:
-        return "document"
-    return "image" if ext in fetch.IMAGE_EXTS or ext in fetch.APPLE_EXTS else "media"
+def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
+    update(job_id, status="downloading")
+    found, note = fetch.images(url, tmp, everything, browser,
+                               on_count=lambda n, slow: update(job_id, note=f"{n} image{'s' * (n != 1)} so far" + (
+                                   ". The site is limiting downloads, so this will take a while." if slow else "")))
+    failed = []
+    for i, (src, name) in enumerate(found):
+        tools.check()
+        update(job_id, status="converting", progress=100 * i / len(found))
+        try:
+            save_image(job_id, src, name, fmt_id, out_dir, tmp, i, media.probe(src))
+        except media.MediaError as e:
+            failed.append(str(e))
+    if failed and len(failed) == len(found):
+        raise media.MediaError(failed[0])
+    if note and note.startswith("Stopped at"):
+        add_offer(job_id, "everything", note, "Save them all")
+        note = ""
+    update(job_id, note=" ".join(x for x in (note, f"{len(failed)} couldn't be converted." if failed else "") if x))
 
 
-WRONG_KIND = {"folder": "That's a folder. Pick Zip, or add the files inside it.",
-              "document": "That's a document. Pick Document or Zip.",
-              "pdf": "That's a PDF. Pick Document, Image or Zip.",
-              "image": "That's an image. Pick Image or Zip.",
-              "media": "That isn't {}. Pick Video, Audio or Zip."}
-
+# ---------- files on this Mac ----------
 
 def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
     """Convert a file that's already on this Mac."""
@@ -430,14 +469,6 @@ def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
         save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0, probed)
     else:
         update(job_id, note=finish(job_id, src, probed, src.stem, fmt_id, out_dir, tmp, opts, None))
-
-
-def size(n):
-    """Bytes as Finder shows them."""
-    for unit in ("bytes", "KB", "MB", "GB", "TB"):
-        if n < 1000 or unit == "TB":
-            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") or n >= 100 else f"{n:.1f} {unit}"
-        n /= 1000
 
 
 def pdf_specs(path):
@@ -527,7 +558,8 @@ def trash(job_id, sources):
 
 
 def move_to_trash(path):
-    return NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(NSURL.fileURLWithPath_(str(path)), None, None)[0]
+    url = NSURL.fileURLWithPath_(str(path))
+    return NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(url, None, None)[0]
 
 
 def readable(src, tmp, i):
@@ -567,24 +599,3 @@ def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed):
     for used in (src, original):  # a big gallery shouldn't be on the disk twice
         if used.is_relative_to(tmp):
             used.unlink(missing_ok=True)
-
-
-def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
-    update(job_id, status="downloading")
-    found, note = fetch.images(url, tmp, everything, browser,
-                               on_count=lambda n, slow: update(job_id, note=f"{n} image{'s' * (n != 1)} so far" + (
-                                   ". The site is limiting downloads, so this will take a while." if slow else "")))
-    failed = []
-    for i, (src, name) in enumerate(found):
-        tools.check()
-        update(job_id, status="converting", progress=100 * i / len(found))
-        try:
-            save_image(job_id, src, name, fmt_id, out_dir, tmp, i, media.probe(src))
-        except media.MediaError as e:
-            failed.append(str(e))
-    if failed and len(failed) == len(found):
-        raise media.MediaError(failed[0])
-    if note and note.startswith("Stopped at"):
-        add_offer(job_id, "everything", note, "Save them all")
-        note = ""
-    update(job_id, note=" ".join(x for x in (note, f"{len(failed)} couldn't be converted." if failed else "") if x))

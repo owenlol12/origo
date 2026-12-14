@@ -1,4 +1,5 @@
 """Running yt-dlp, gallery-dl and ffmpeg so that a job can be stopped at any moment."""
+import contextlib
 import os
 import signal
 import subprocess
@@ -14,10 +15,8 @@ class Stopped(Exception):
 
 
 def _kill(proc):
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)  # the whole group: yt-dlp starts ffmpeg itself
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 def run(cmd, on_line=lambda line: None):

@@ -90,7 +90,7 @@ def make(sources, dst, on_progress=lambda p: None):
                             out.write(piece)
                             moved(len(piece))
             except PermissionError:
-                raise MediaError(f"Origo can't open {path.name}, so nothing was zipped.")
+                raise MediaError(f"Origo can't open {path.name}, so nothing was zipped.") from None
     try:
         with zipfile.ZipFile(dst) as z:
             for info in z.infolist():
@@ -98,5 +98,5 @@ def make(sources, dst, on_progress=lambda p: None):
                     while piece := f.read(CHUNK):
                         moved(len(piece))
     except (zipfile.BadZipFile, zlib.error):
-        raise MediaError("The zip didn't read back correctly, so it was deleted. Try again.")
+        raise MediaError("The zip didn't read back correctly, so it was deleted. Try again.") from None
     return len(sizes), total

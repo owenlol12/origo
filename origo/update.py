@@ -3,6 +3,7 @@
 Homebrew fetches each new version over HTTPS, checks it against the checksum in its formula, and installs it.
 Sites change often, so a current yt-dlp matters more than anything else here.
 """
+import contextlib
 import json
 import os
 import shutil
@@ -38,7 +39,8 @@ def brew(*args, timeout=1800):
                        stdin=subprocess.DEVNULL, start_new_session=True, timeout=timeout)
     if r.returncode:
         lines = [x for x in (r.stderr or r.stdout).splitlines() if x.strip()]
-        raise UpdateError(next((x.removeprefix("Error: ") for x in lines if x.startswith("Error")), lines[-1] if lines else "Homebrew couldn't finish."))
+        error = next((x.removeprefix("Error: ") for x in lines if x.startswith("Error")), None)
+        raise UpdateError(error or (lines[-1] if lines else "Homebrew couldn't finish."))
     return r.stdout
 
 
@@ -99,10 +101,8 @@ def _install(new):
 
 def tidy():
     """Remove older versions of Origo that an update left behind."""
-    try:
+    with contextlib.suppress(UpdateError, OSError, subprocess.TimeoutExpired):
         brew("cleanup", "origo")
-    except (UpdateError, OSError, subprocess.TimeoutExpired):
-        pass
 
 
 def _list(new):

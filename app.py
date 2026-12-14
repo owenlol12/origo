@@ -5,6 +5,7 @@ This is the Mac app's window. The page in ui/ is built into it and calls the met
 so there is no server and no open port.
 """
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -37,10 +38,8 @@ SAVING = threading.Lock()
 def load_settings():
     s = {"outDir": str(DEFAULT_OUT), "askEachTime": False, "browser": "", "choices": {}, "appearance": "system",
          "notify": True, "autoUpdate": True, "updateChecked": 0}
-    try:
+    with contextlib.suppress(OSError, ValueError):  # none yet, or unreadable
         s.update(json.loads(SETTINGS_FILE.read_text()))
-    except (OSError, ValueError):
-        pass
     return s
 
 
@@ -79,7 +78,7 @@ def check_folder(path):
     try:
         p.mkdir(parents=True, exist_ok=True)
     except OSError:
-        raise ValueError("Can't create that folder.")
+        raise ValueError("Can't create that folder.") from None
     if not os.access(p, os.W_OK):
         raise ValueError("Origo can't write to that folder.")
     return str(p)
@@ -211,9 +210,6 @@ class Api:
             raise ValueError("That file has been moved or deleted.")
         mac.show_in_finder(path)
 
-    def open_folder(self):
-        mac.open_folder(check_folder(load_settings()["outDir"]))
-
 
 def page():
     """The whole interface as one document, so nothing has to be served."""
@@ -269,7 +265,8 @@ class App:
             saved, failed = (sum(j["status"] == s for j in new.values()) for s in ("done", "error"))
             if len(new) == 1:
                 job = next(iter(new.values()))
-                mac.notify("Saved" if saved else "Couldn't save", job["files"][0]["name"] if job["files"] else job["title"] or job["url"])
+                name = job["files"][0]["name"] if job["files"] else job["title"] or job["url"]
+                mac.notify("Saved" if saved else "Couldn't save", name)
             else:
                 mac.notify("Origo is finished", f"{saved} saved" + (f", {failed} failed" if failed else ""))
 

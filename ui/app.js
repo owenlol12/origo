@@ -171,7 +171,7 @@ addEventListener('drop', (e) => {
 const links = $('#links');
 function count() {
   const some = memory.mode === 'files', n = some ? files.length : new Set(links.value.split(/\s+/).filter((w) => /^https?:\/\//.test(w))).size;
-const zip = some && picked('kind') === 'zip', what = zip ? 'item' : some ? 'file' : 'link';
+  const zip = some && picked('kind') === 'zip', what = zip ? 'item' : some ? 'file' : 'link';
   $('#goText').textContent = (zip ? 'Zip' : some ? 'Convert' : 'Download') + (n > 1 || (zip && n) ? ` ${n} ${what}${n > 1 ? 's' : ''}` : '');
 }
 links.oninput = count;
@@ -216,25 +216,31 @@ const art = { audio: icon('M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4'), video: icon(
 const button = (what, data, d) => `<button type="button" class="act" title="${what}" aria-label="${what}" ${data}>${icon(d)}</button>`;
 const find = (id, i) => button('Show in Finder', `data-reveal="${id}" data-index="${i}"`, 'M10.5 4a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13M15.2 15.2L20 20');
 
+function timeLeft(s) {
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m left`;
+  return s >= 60 ? `${Math.round(s / 60)}m left` : s ? `${s}s left` : '';
+}
+
 // A row is a picture, three lines of text exactly as tall as the picture, and one button. Anything extra goes underneath.
 function row(id, j) {
-  const left = j.left >= 3600 ? `${Math.floor(j.left / 3600)}h ${Math.floor(j.left % 3600 / 60)}m left` : j.left >= 60 ? `${Math.round(j.left / 60)}m left` : j.left ? `${j.left}s left` : '';
   const one = j.files.length === 1, over = ended(j), first = j.files[0];
   const pct = !over && j.status !== 'queued' && j.progress > 0 ? ` ${Math.round(j.progress)}%` : '';
   const name = (one && first.name) || j.title || j.url.replace(/^https?:\/\/(www\.)?/, '');
   const line = (list, kind = '') => `<div class="meta ${kind}" title="${esc(list.join(', '))}">${list.map((t) => `<span>${esc(t)}</span>`).join('')}</div>`;
-  const second = first ? first.specs.split(' · ') : over ? j.label : [...j.label, j.speed, left].filter(Boolean);
+  const second = first ? first.specs.split(' · ') : over ? j.label : [...j.label, j.speed, timeLeft(j.left)].filter(Boolean);
   const third = !over ? `<div class="track"><i style="transform:scaleX(${j.progress / 100})"></i></div>`
     : j.status === 'cancelled' ? line(['Cancelled'])
     : j.error ? `<div class="meta bad wrap">${esc(j.error)}</div>`
     : first?.source && first.source !== first.specs ? line(`From ${first.source}`.split(' · ')) : '';
+  const action = !over ? button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')
+    : j.status !== 'done' ? button('Try again', `data-retry="${id}"`, 'M19 12a7 7 0 1 1-2.2-5.1M17 3v4h-4')
+    : one ? find(id, 0) : '<span></span>';
   return `<div class="art">${j.cover ? `<img src="${covers.get(id)?.src || ''}" alt="">` : art[j.kind] || art.video}</div>
   <div class="text">
     <div class="name"><b title="${esc(j.url || name)}">${esc(name)}</b>${over ? '' : `<span class="meta">${states[j.status]}${pct}</span>`}</div>
     ${line(second)}${third}
   </div>
-  ${!over ? button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')
-    : j.status !== 'done' ? button('Try again', `data-retry="${id}"`, 'M19 12a7 7 0 1 1-2.2-5.1M17 3v4h-4') : one ? find(id, 0) : '<span></span>'}
+  ${action}
   ${j.note ? `<div class="more meta wrap">${esc(j.note)}</div>` : ''}
   ${(over && j.offers || []).map((o) => `<div class="more"><span class="meta wrap">${esc(o.text)}</span>
     <button type="button" class="pill" data-accept="${id}" data-offer="${o.id}">${esc(o.button)}</button></div>`).join('')}
@@ -264,7 +270,7 @@ async function forget() {
 }
 async function clearFinished() {
   await forget();
-  clearing = [...shown].filter(([, r]) => ['done', 'error', 'cancelled'].includes(r.status)).map(([id]) => id);
+  clearing = [...shown].filter(([, r]) => ended(r)).map(([id]) => id);
   if (!clearing.length) return;
   $('#toastText').textContent = `Cleared ${clearing.length} from the list`; $('#toast').hidden = false;
   clearTimer = setTimeout(forget, 6000);

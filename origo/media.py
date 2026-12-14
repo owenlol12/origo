@@ -9,6 +9,7 @@ from .formats import FORMATS
 CODEC_NAMES = {"hevc": "H.265", "h264": "H.264", "av1": "AV1", "vp9": "VP9", "prores": "ProRes 422",
                "aac": "AAC", "opus": "Opus", "mp3": "MP3", "alac": "ALAC", "flac": "FLAC", "vorbis": "Vorbis",
                "ac3": "AC-3", "eac3": "E-AC-3", "mjpeg": "JPG", "png": "PNG", "webp": "WebP", "gif": "GIF", "tiff": "TIFF"}
+CHANNELS = {1: "mono", 2: "stereo", 6: "5.1 surround", 8: "7.1 surround"}
 PRORES_BITS_PER_PIXEL = 2.4  # Apple's ProRes 422 target: 147 Mbps at 1920x1080, 29.97 fps
 
 
@@ -49,9 +50,6 @@ def duration(info):
 def bits(stream):
     """Bit depth of a PCM or FLAC stream."""
     return int(stream.get("bits_per_raw_sample") or 0) or int(stream.get("bits_per_sample") or 0)
-
-
-CHANNELS = {1: "mono", 2: "stereo", 6: "5.1 surround", 8: "7.1 surround"}
 
 
 def describe(info, image=False):

@@ -137,4 +137,6 @@ def public():
     """The format list the page shows."""
     return [{"id": k, "kind": f["kind"], "name": f["name"], "codec": f["codec"], "detail": f["detail"],
              "linksOnly": f.get("links_only", False), "filesOnly": f.get("files_only", False),
-             "surround": has_surround(k), "choices": [{"id": c, "options": o, "default": default(c, o)} for c, o in choices(k).items()]} for k, f in FORMATS.items()]
+             "surround": has_surround(k),
+             "choices": [{"id": c, "options": o, "default": default(c, o)} for c, o in choices(k).items()]}
+            for k, f in FORMATS.items()]
