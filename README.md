@@ -1,5 +1,9 @@
 # Origo
 
+[![Tests](https://github.com/owenlol12/origo/actions/workflows/ci.yml/badge.svg)](https://github.com/owenlol12/origo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/owenlol12/origo)](https://github.com/owenlol12/origo/releases)
+[![MIT licence](https://img.shields.io/github/license/owenlol12/origo)](LICENSE)
+
 A Mac app that saves links, or converts files you already have, in the exact format you need.
 Every file says what it really is: codec, resolution, frame rate, bit depth, and the source it came from.
 
@@ -83,7 +87,7 @@ rm -rf ~/Library/Application\ Support/Origo
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), and [ROADMAP.md](ROADMAP.md) for ideas.
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [ROADMAP.md](ROADMAP.md) for ideas. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 

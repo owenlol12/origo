@@ -1,8 +1,15 @@
 # Changelog
 
-## 1.0.0
+All notable changes to Origo are listed here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-14
 
 The first public version.
+
+### Added
 
 - Save links as video, audio or images, and convert files you already have.
 - Video: H.265, H.264, AV1, ProRes 422, WebM and GIF, with a separate choice of resolution.
@@ -11,4 +18,7 @@ The first public version.
 - Documents: PDF, DOCX, RTF and TXT, from files in any common text encoding.
 - Zips that open correctly on any computer.
 - A see-through native window, equally so in light and dark.
-- Keeps itself and its downloaders up to date through Homebrew.
+- Updates for Origo and its downloaders, through Homebrew.
+
+[Unreleased]: https://github.com/owenlol12/origo/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/owenlol12/origo/releases/tag/v1.0.0

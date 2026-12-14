@@ -1,0 +1,15 @@
+name: Suggest something
+description: A format, an option, or a better way to do something
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task, not only the feature. Check ROADMAP.md first, in case it's already planned.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What would you like Origo to do?
+    validations:
+      required: true

@@ -1,5 +1,6 @@
 name: Something doesn't work
 description: A download or conversion failed, or the app misbehaved
+labels: [bug]
 body:
   - type: textarea
     attributes:
