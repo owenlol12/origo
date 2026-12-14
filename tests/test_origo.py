@@ -1,0 +1,508 @@
+"""Offline tests. They make their own media and serve it locally, so no site is contacted.
+
+Run:  python3 -m unittest discover tests
+"""
+import functools
+import http.server
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app  # noqa: E402
+from origo import docs, fetch, jobs, media, tools, update  # noqa: E402
+from origo.formats import FORMATS, clean, order, selector  # noqa: E402
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+def tearDownModule():
+    jobs.shut_down()
+
+
+class Offline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.web = Path(cls.dir.name) / "web"
+        cls.web.mkdir()
+        w = cls.web
+        video = ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2"]
+        ff(*video, "-f", "lavfi", "-i", "sine=440:r=48000:d=2", "-ac", "2", "-c:v", "libx264", "-c:a", "aac", str(w / "clip.mp4"))
+        ff(*video, "-f", "lavfi", "-i", "anullsrc=cl=5.1:r=48000:d=2", "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(w / "surround.mp4"))
+        ff(*video, "-c:v", "libx264", str(w / "silent.mp4"))
+        ff("-f", "lavfi", "-i", "color=red@0.5:s=64x48,format=rgba", "-frames:v", "1", str(w / "clear.png"))
+        ff("-f", "lavfi", "-i", "testsrc2=s=64x48", "-frames:v", "1", str(w / "photo.jpg"))
+        (w / "page.html").write_text("<p>nothing here</p>")
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(w)))
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}/"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.dir.cleanup()
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp(dir=self.dir.name))
+
+    def grab(self, name, fmt, everything=False, local=False, **opts):
+        source = self.web / name if local else self.base + name
+        jid = jobs.submit(source, fmt, str(self.out), clean(fmt, opts), everything)
+        for _ in range(600):
+            job = jobs.public_jobs()[jid]
+            if job["status"] in ("done", "error"):
+                self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".origo-")], [])
+                return job
+            time.sleep(0.1)
+        self.fail("timed out")
+
+    def saved(self, name, fmt, **opts):
+        job = self.grab(name, fmt, **opts)
+        self.assertEqual(job["status"], "done", job["error"])
+        return self.out / job["files"][0]["name"]
+
+    def test_every_format_from_links_and_files(self):
+        for local in (False, True):
+            for fmt, f in FORMATS.items():
+                if f["kind"] not in ("video", "audio") or fmt == "gif" or (local and fmt == "mp4-h264"):
+                    continue  # these have tests of their own
+                with self.subTest(fmt, local=local):
+                    info = media.probe(self.saved("clip.mp4", fmt, local=local))
+                    codec = info["video"]["codec_name"] if f["kind"] == "video" else info["audio"]["codec_name"]
+                    self.assertEqual(codec, {"wav": "pcm_s24le", "aiff": "pcm_s24be"}.get(fmt) or f.get("video") or f["audio"])
+                    self.assertEqual((info["audio"]["channels"], info["audio"]["sample_rate"]), (2, "48000"))
+                    self.assertAlmostEqual(media.duration(info), 2, delta=0.15)
+                    if f["kind"] == "audio":
+                        self.assertIsNone(info["video"])
+                    if fmt == "mov-prores":
+                        self.assertEqual((info["video"]["profile"], info["audio"]["codec_name"]), ("Standard", "pcm_s24le"))
+
+    def test_bit_depth(self):
+        for fmt, depth, codec in (("wav", "16", "pcm_s16le"), ("wav", "32f", "pcm_f32le"), ("aiff", "16", "pcm_s16be")):
+            self.assertEqual(media.probe(self.saved("clip.mp4", fmt, depth=depth))["audio"]["codec_name"], codec)
+        for depth in (16, 24):
+            self.assertEqual(media.bits(media.probe(self.saved("clip.mp4", "flac", depth=str(depth)))["audio"]), depth)
+
+    def test_resolution(self):
+        ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=1", "-c:v", "libx264", str(self.web / "wide.mp4"))
+        ff("-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=1", "-c:v", "libx264", str(self.web / "tall.mp4"))
+        for fmt in ("mp4-h265", "mp4-h264", "mp4-av1", "mov-prores"):
+            for name, size in (("wide.mp4", (1280, 720)), ("tall.mp4", (720, 1280))):
+                with self.subTest(fmt, name=name):
+                    v = media.probe(self.saved(name, fmt, local=True, resolution=720))["video"]
+                    self.assertEqual((v["width"], v["height"]), size)
+        job = self.grab("clip.mp4", "mp4-h264", resolution=1080)
+        self.assertIn("closest size without enlarging is 180p", job["note"])
+        self.assertIn("320×180", job["files"][0]["specs"])
+
+    def test_choices_are_checked(self):
+        self.assertEqual(clean("wav", {"depth": "99", "rate": "x", "resolution": 720}), {"depth": "24", "rate": 0, "surround": False})
+        self.assertEqual(clean("aiff", {"depth": "32f"})["depth"], "24")
+        self.assertEqual(clean("mp4-h264", {"resolution": 1080, "depth": "16"}), {"resolution": 1080, "surround": False})
+
+    def test_files_keep_their_tags_and_stay_put(self):
+        src = self.web / "song.wav"
+        ff("-f", "lavfi", "-i", "sine=440:r=96000:d=1", "-ac", "2", "-c:a", "pcm_s24le", "-metadata", "artist=Someone", str(src))
+        before = src.read_bytes()
+        for fmt in ("flac", "mp3", "m4a", "opus", "aiff"):
+            with self.subTest(fmt):
+                info = media.probe(self.saved("song.wav", fmt, local=True))
+                tags = {k.lower(): v for s in (info["format"], info["audio"]) for k, v in s.get("tags", {}).items()}
+                self.assertEqual(tags.get("artist"), "Someone")
+                if fmt in ("flac", "aiff"):
+                    self.assertEqual(info["audio"]["sample_rate"], "96000")
+        self.assertEqual(src.read_bytes(), before)
+
+    def test_wrong_kind_of_file_explains_itself(self):
+        self.assertIn("Pick Image", self.grab("photo.jpg", "wav", local=True)["error"])
+        self.assertIn("isn't an image", self.grab("clip.mp4", "png", local=True)["error"])
+        (self.web / "broken.mp4").write_text("not a video")
+        self.assertIn("can't read", self.grab("broken.mp4", "wav", local=True)["error"])
+        self.assertIn("moved or deleted", self.grab("gone.mp4", "wav", local=True)["error"])
+
+    def test_photos(self):
+        sips = lambda *a: subprocess.run(["sips", *map(str, a)], capture_output=True, text=True, check=True).stdout  # noqa: E731
+        p3 = "/System/Library/ColorSync/Profiles/Display P3.icc"
+        ff("-f", "lavfi", "-i", "testsrc2=s=2016x1512", "-frames:v", "1", str(self.web / "big.png"))
+        sips("--matchTo", p3, "-s", "format", "heic", self.web / "big.png", "--out", self.web / "phone.heic")
+        for fmt in ("png", "jpg"):
+            with self.subTest(fmt):
+                job = self.grab("phone.heic", fmt, local=True)
+                self.assertEqual(job["status"], "done", job["error"])
+                self.assertIn("2016×1512", job["files"][0]["specs"])  # not one 512 px tile
+                self.assertIn("Display P3", sips("-g", "profile", self.out / job["files"][0]["name"]))
+        jpg = (self.web / "photo.jpg").read_bytes()  # 64x48, then marked as turned on its side
+        exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"
+        (self.web / "turned.jpg").write_bytes(jpg[:2] + b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + jpg[2:])
+        v = media.probe(self.saved("turned.jpg", "png", local=True))["video"]
+        self.assertEqual((v["width"], v["height"]), (48, 64))
+
+    def test_gif_becomes_video(self):
+        ff("-f", "lavfi", "-i", "testsrc2=s=101x75:r=10:d=1", str(self.web / "loop.gif"))
+        v = media.probe(self.saved("loop.gif", "mp4-h264", local=True))["video"]
+        self.assertEqual((v["width"], v["height"], v["pix_fmt"]), (100, 74, "yuv420p"))
+
+    def test_copied_video_is_bit_identical(self):
+        md5 = lambda p: subprocess.run(["ffmpeg", "-v", "error", "-i", str(p), "-map", "0:v", "-c", "copy",  # noqa: E731
+                                        "-bsf:v", "h264_mp4toannexb", "-f", "md5", "-"], capture_output=True, text=True).stdout
+        out = md5(self.saved("clip.mp4", "mp4-h264"))
+        self.assertTrue(out.startswith("MD5="))
+        self.assertEqual(out, md5(self.web / "clip.mp4"))
+
+    def test_stereo_by_default_and_surround_on_request(self):
+        self.assertEqual(media.probe(self.saved("surround.mp4", "wav"))["audio"]["channels"], 2)
+        self.assertEqual(media.probe(self.saved("surround.mp4", "wav", surround=True))["audio"]["channels"], 6)
+        self.assertEqual(media.probe(self.saved("surround.mp4", "mp3", surround=True))["audio"]["channels"], 2)
+
+    def test_resample(self):
+        for fmt in ("wav", "aiff", "flac"):
+            self.assertEqual(media.probe(self.saved("clip.mp4", fmt, rate=44100))["audio"]["sample_rate"], "44100")
+
+    def test_silent_video(self):
+        self.assertIsNone(media.probe(self.saved("silent.mp4", "mp4-h265"))["audio"])
+        self.assertIn("no sound", self.grab("silent.mp4", "wav")["error"])
+
+    def test_images(self):
+        self.assertEqual(self.saved("photo.jpg", "original").read_bytes(), (self.web / "photo.jpg").read_bytes())
+        self.assertEqual(self.saved("photo.jpg", "jpg").read_bytes(), (self.web / "photo.jpg").read_bytes())
+        self.assertEqual(media.probe(self.saved("photo.jpg", "png"))["video"]["codec_name"], "png")
+        flat = self.saved("clear.png", "jpg")
+        rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", str(flat), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True).stdout[:3]
+        for got, want in zip(rgb, (255, 128, 128)):  # half-transparent red over white
+            self.assertAlmostEqual(got, want, delta=4)
+
+    def test_page_without_media_explains_itself(self):
+        self.assertIn("Couldn't find an image", self.grab("page.html", "png")["error"])
+        self.assertEqual(self.grab("page.html", "mp4-h265")["status"], "error")
+
+    def test_never_overwrites(self):
+        a, b = self.saved("clip.mp4", "wav"), self.saved("clip.mp4", "wav")
+        self.assertEqual((a.name, b.name), ("clip.wav", "clip (2).wav"))
+
+    def test_cancel_stops_at_once_and_leaves_nothing(self):
+        ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
+        jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})
+        while not (jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"]):
+            time.sleep(0.05)
+        waiting = [jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {}) for _ in range(4)]
+        for j in [jid, *waiting]:
+            jobs.cancel(j)
+        end = time.time() + 5
+        while any(self.out.iterdir()) and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual({jobs.public_jobs()[j]["status"] for j in [jid, *waiting]}, {"cancelled"})
+        self.saved("clip.mp4", "wav")  # the queue still works afterwards
+
+    def test_stop_reaches_a_command_that_started_another(self):
+        seen = []
+
+        def job():
+            tools.begin()
+            seen.append(threading.get_ident())
+            try:
+                tools.run(["sh", "-c", "echo go; sleep 30"], lambda line: seen.append(tools.run(["true"])[0]) or False)
+            except tools.Stopped:
+                seen.append("stopped")
+        t = threading.Thread(target=job)
+        t.start()
+        while len(seen) < 2:
+            time.sleep(0.02)
+        tools.stop(seen[0])
+        t.join(3)
+        self.assertEqual(seen[1:], [0, "stopped"])
+
+    def test_surround_is_pointed_out_and_offered(self):
+        stereo = self.grab("surround.mp4", "wav")
+        self.assertIn("5.1 surround", stereo["offers"][0]["text"])
+        self.assertEqual([self.grab(n, f, **o)["offers"] for n, f, o in (
+            ("clip.mp4", "wav", {}), ("surround.mp4", "mp3", {}), ("surround.mp4", "wav", {"surround": True}))], [[], [], []])
+        first = next(i for i, j in jobs.public_jobs().items() if j == stereo)
+        self.assertIsNone(jobs.accept(first, "everything"))
+        again = jobs.accept(first, "surround")
+        self.wait_until(lambda: jobs.public_jobs()[again]["status"] == "done")
+        self.assertIn("5.1 surround", jobs.public_jobs()[again]["files"][0]["specs"])
+        self.assertIsNone(jobs.accept(first, "surround"))
+
+    def make(self, sources, fmt, **opts):
+        """Convert local files, and return (job, its files)."""
+        opts = {**clean(fmt, opts), "trash": opts.get("trash", False)}
+        jid = jobs.submit(sources, fmt, str(self.out), opts)
+        self.wait_until(lambda: jobs.public_jobs()[jid]["status"] in jobs.ENDED and jid not in jobs.THREADS)
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".origo-")], [])
+        job = jobs.public_jobs()[jid]
+        return job, [jobs.file_path(jid, i) for i in range(len(job["files"]))]
+
+    def test_zip_is_clean_small_and_safe_on_windows(self):
+        src = self.out / "Stems"
+        (src / "空文件夹").mkdir(parents=True)
+        (src / "春天 cafe\u0301.txt").write_text("repeat " * 9000)  # é as two characters, as macOS may store it
+        (src / "run.sh").write_text("#!/bin/sh\n")
+        (src / "run.sh").chmod(0o755)
+        (src / "link").symlink_to("run.sh")
+        (src / ".DS_Store").write_text("junk")
+        (src / "._run.sh").write_text("junk")
+        (src / "noise.bin").write_bytes(jobs.os.urandom(300_000))
+        job, (path,) = self.make(src, "zip")
+        self.assertEqual(path.name, "Stems.zip")
+        self.assertIn("smaller", job["files"][0]["specs"])
+        with zipfile.ZipFile(path) as z:
+            names = {i.filename: i for i in z.infolist()}
+            self.assertEqual(set(names), {"Stems/", "Stems/空文件夹/", "Stems/春天 caf\u00e9.txt", "Stems/run.sh", "Stems/link", "Stems/noise.bin"})
+            self.assertTrue(all(i.flag_bits & 0x800 for n, i in names.items() if not n.isascii()))  # marked as UTF-8
+            self.assertEqual(names["Stems/noise.bin"].compress_type, zipfile.ZIP_STORED)
+            self.assertLess(names["Stems/春天 caf\u00e9.txt"].compress_size, 1000)
+        back = self.out / "back"
+        subprocess.run(["ditto", "-xk", str(path), str(back)], check=True)  # what Finder uses
+        self.assertEqual((back / "Stems/run.sh").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(jobs.os.readlink(back / "Stems/link"), "run.sh")
+        self.assertEqual((back / "Stems/noise.bin").read_bytes(), (src / "noise.bin").read_bytes())
+
+    def test_zip_of_several_things(self):
+        a, b = self.out / "a" / "Mix.txt", self.out / "b" / "Mix.txt"
+        for p in (a, b):
+            p.parent.mkdir()
+            p.write_text(p.parent.name)
+        _, (path,) = self.make([a, b], "zip")
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual({n: z.read(n) for n in z.namelist()}, {"Mix.txt": b"a", "Mix (2).txt": b"b"})
+        self.assertEqual(path.name, "Archive.zip")
+
+    def test_zipping_a_folder_into_itself(self):
+        (self.out / "x.txt").write_text("x")
+        _, (path,) = self.make(self.out, "zip")
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual([n for n in z.namelist() if "origo" in n or n.endswith(".zip")], [])
+
+    def test_text_encodings(self):
+        chinese = "这是一个测试文件，用来检查编码。春天来了，花都开了。\r\n第二行。"
+        for name, text in (("gb18030", chinese), ("big5", "這是一個測試檔案，用來檢查編碼。春天來了，花都開了。"), ("utf-16", chinese),
+                           ("shift_jis", "これはテストです。文字コードを確認します。カタカナ。"), ("cp1252", "Café déjà vu – “quotes” naïve résumé")):
+            with self.subTest(name):
+                src = self.out / f"{name}.txt"
+                src.write_bytes(text.encode(name))
+                _, (path,) = self.make(src, "txt")
+                self.assertEqual(path.read_bytes().decode(), text)
+        src.write_text("already fine", encoding="utf-8")
+        job, files = self.make(src, "txt")
+        self.assertEqual((job["status"], files), ("done", []))
+        self.assertIn("already", job["note"])
+
+    def test_documents(self):
+        src = self.out / "Essay 论文.md"
+        src.write_text("春天 café\n" + "A line long enough to wrap when the page is narrow, as it is here. " * 400)
+        made = {f: self.make(src, f)[1][0] for f in ("pdf", "docx", "rtf")}
+        self.assertEqual(docs.pages(made["pdf"]) > 3, True)
+        for f, path in made.items():
+            with self.subTest(f):
+                _, (text,) = self.make(path, "txt")
+                self.assertIn("春天 café", text.read_text())
+                self.assertEqual(text.read_text().count("wrap"), 400)
+        job, files = self.make(made["pdf"], "png")
+        self.assertEqual(len(files), docs.pages(made["pdf"]))
+        self.assertEqual(media.probe(files[0])["video"]["width"], 1700)  # 8.5 inches at 200 dpi
+        with zipfile.ZipFile(made["docx"], "a") as z:
+            z.writestr("word/media/image1.png", "x")
+        self.assertIn("pictures were left out", self.make(made["docx"], "pdf")[0]["note"])
+        (self.out / "deck.pptx").write_text("x")
+        self.assertIn("PowerPoint", self.make(self.out / "deck.pptx", "pdf")[0]["error"])
+
+    def test_every_image_format(self):
+        for fmt in ("png", "jpg", "webp", "heic", "tiff"):
+            for start in ("clear.png", "photo.jpg"):
+                with self.subTest(f"{start} to {fmt}"):
+                    job, files = self.make(self.web / start, fmt)
+                    self.assertEqual(job["status"], "done", job["error"])
+                    if start.endswith(fmt):
+                        self.assertIn("already", job["note"])
+                        continue
+                    _, (back,) = self.make(files[0], "png") if fmt != "png" else (0, files)
+                    v = media.probe(back)["video"]
+                    self.assertEqual((v["width"], v["height"]), (64, 48))
+                    self.assertEqual("a" in v["pix_fmt"], start == "clear.png" and fmt != "jpg")
+        _, (path,) = self.make([self.web / "photo.jpg", self.web / "clear.png"], "pdf-image")
+        self.assertEqual(docs.pages(path), 2)
+
+    def test_webm_and_gif(self):
+        for fmt, codec in (("webm", "vp9"), ("gif", "gif")):
+            info = media.probe(self.saved("clip.mp4", fmt, local=True))
+            self.assertEqual((info["video"]["codec_name"], bool(info["audio"])), (codec, fmt == "webm"))
+
+    def test_converting_to_the_same_format_makes_no_copy(self):
+        for name, fmt in (("clip.mp4", "mp4-h264"), ("photo.jpg", "jpg"), ("clear.png", "png")):
+            job, files = self.make(self.web / name, fmt)
+            self.assertEqual((job["status"], files), ("done", []), name)
+        self.assertTrue(self.make(self.web / "clip.mp4", "mp4-h265")[1])
+
+    def test_originals_go_to_the_trash_only_when_replaced(self):
+        gone = []
+        with unittest.mock.patch.object(jobs, "move_to_trash", lambda p: gone.append(p.name) or True):
+            self.make(self.web / "photo.jpg", "png")
+            self.make(self.web / "photo.jpg", "jpg", trash=True)      # nothing made
+            self.make(self.web / "silent.mp4", "wav", trash=True)     # failed
+            self.make(self.web / "surround.mp4", "wav", trash=True)   # its surround sound would be lost
+            self.assertEqual(gone, [])
+            self.make(self.web / "photo.jpg", "png", trash=True)
+            self.make([self.web / "photo.jpg", self.web / "clip.mp4"], "zip", trash=True)
+            self.assertEqual(gone, ["photo.jpg", "photo.jpg", "clip.mp4"])
+
+    def test_wrong_kinds_say_what_to_pick(self):
+        for name, fmt, word in (("photo.jpg", "wav", "Image"), ("clip.mp4", "png", "Video"), ("clip.mp4", "pdf", "Video"), (".", "png", "folder")):
+            self.assertIn(word, self.make(self.web / name, fmt)[0]["error"])
+
+    def test_image_limit_counts_across_albums(self):
+        fake = self.web / "gallery-dl"
+        fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -D ] && d=$2; shift; done\nmkdir -p \"$d\"\n"
+                        f"for i in $(seq 200); do cp '{self.web}/photo.jpg' \"$d/$i.jpg\"; echo \"$d/$i.jpg\"; done\n")
+        fake.chmod(0o755)
+        with unittest.mock.patch.dict("os.environ", PATH=f"{self.web}:{app.os.environ['PATH']}"):
+            capped = self.grab("page.html", "original")
+            full = self.grab("page.html", "original", everything=True)
+        self.assertEqual((len(capped["files"]), len(full["files"])), (fetch.GALLERY_LIMIT, 200))
+        self.assertIn("Stopped at 50", capped["offers"][0]["text"])
+
+    def test_covers(self):
+        for name, fmt, has in (("clip.mp4", "mp4-h264", True), ("photo.jpg", "original", True), ("clip.mp4", "wav", False)):
+            job = self.grab(name, fmt)
+            self.assertEqual(bool(job["cover"]), has, name)
+
+    def test_channel_opens_into_its_videos(self):
+        video = lambda n: {"url": f"https://www.youtube.com/watch?v={n}"}  # noqa: E731
+        page = {"entries": [{"webpage_url": "https://www.youtube.com/@x/videos", "entries": [video(1), video(2)]},
+                            {"webpage_url": "https://www.youtube.com/@x/shorts", "entries": [video(2), video(3), None]}]}
+        with unittest.mock.patch.object(tools, "run", return_value=(0, [json.dumps(page)])):
+            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", True), [video(n)["url"] for n in (1, 2, 3)])
+            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", False), ["https://www.youtube.com/@x"])
+
+    def test_leftovers_of_a_crash_are_cleared(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        dead, alive, other = (self.out / n for n in (f".origo-{gone.pid}-abc", f".origo-{jobs.os.getpid()}-abc", ".origo-notes"))
+        for d in (dead, alive, other):
+            d.mkdir()
+        jobs.clear_leftovers(self.out)
+        self.assertEqual([d.exists() for d in (dead, alive, other)], [False, True, True])
+
+    def test_the_page_is_self_contained(self):
+        html = app.page()
+        self.assertNotRegex(html, r'(src|href)="(?!\$|data:)|fetch\(|localhost')
+        self.assertIn("pywebviewready", html)
+
+    def test_history_comes_back_and_can_be_retried_and_cleared(self):
+        here = self.out / "support"
+        with unittest.mock.patch.multiple(jobs, JOBS={}, _history=None, _covers=jobs._covers):
+            here.mkdir()
+            jobs.open_history(here)
+            self.assertTrue(self.grab("clip.mp4", "mp4-h265")["cover"])
+            self.assertEqual(self.grab("silent.mp4", "wav", local=True)["status"], "error")
+            self.wait_until(lambda: len(json.loads((here / "history.json").read_text())) == 2)
+            saved = list(jobs.public_jobs().items())
+            jobs.JOBS.clear()
+            jobs.open_history(here)  # as the next launch does
+            self.assertEqual(list(jobs.public_jobs().items()), saved)
+            done, failed = (i for i, _ in saved)
+            self.assertTrue(jobs.file_path(done, 0) and jobs.cover_path(done))
+            self.assertIsNone(jobs.retry(done))
+            again = jobs.retry(failed)
+            self.wait_until(lambda: jobs.public_jobs()[again]["status"] == "error" and not jobs.THREADS)
+            self.assertNotIn(failed, jobs.JOBS)
+            kept = jobs.file_path(done, 0)
+            jobs.clear([done, again])
+            self.assertEqual((jobs.JOBS, list((here / "covers").iterdir()), kept.is_file()), ({}, [], True))
+
+    def wait_until(self, ready):
+        for _ in range(300):
+            if ready():
+                return
+            time.sleep(0.05)
+        self.fail("Took too long")
+
+    def test_updates_wait_for_jobs_and_hold_new_ones(self):
+        calls, state = [], dict(update.state)
+
+        def brew(*args, timeout=0):
+            if args[0] == "outdated" and args[-1] != "--json=v2":
+                raise update.UpdateError("Homebrew fails here when a named formula is outdated")
+            calls.append(args[0])
+            if args[0] == "upgrade":
+                self.assertFalse(jobs.THREADS or jobs.READY.is_set())
+            return {"list": "yt-dlp 1\norigo 1.0.0\n", "--repository": "/nowhere",
+                    "outdated": '{"formulae": [{"name": "yt-dlp", "current_version": "2"}]}'}.get(args[0], "")
+        with unittest.mock.patch.object(update, "brew", brew), unittest.mock.patch.dict(jobs.THREADS, {"busy": 0}):
+            t = threading.Thread(target=update.check, args=(True,))
+            t.start()
+            self.wait_until(lambda: update.state["status"] == "updating")
+            self.assertNotIn("upgrade", calls)
+            jobs.THREADS.clear()
+            t.join(5)
+        self.assertEqual((update.state["status"], update.state["text"], jobs.READY.is_set()),
+                         ("idle", "The downloaders are up to date.", True))
+        self.assertIn("upgrade", calls)
+        update.state.update(state)
+
+    def test_names(self):
+        self.assertEqual(jobs.safe_name("AC/DC: Live\n"), "AC-DC- Live")
+        self.assertEqual(jobs.safe_name("../../etc"), "-..-etc")
+        self.assertEqual(jobs.safe_name("..."), "Untitled")
+        self.assertLessEqual(len(jobs.safe_name("日本語" * 99).encode()), 150)
+
+    def test_links(self):
+        self.assertEqual(app.parse_links("https://a.co/1\n\n https://b.co/2 https://a.co/1"),
+                         (["https://a.co/1", "https://b.co/2"], []))
+        self.assertEqual(app.parse_links("--exec=x file:///etc/passwd")[0], [])
+
+    def test_logins_are_off_unless_chosen(self):
+        self.assertEqual(fetch._cookies(None), [])
+        self.assertEqual(fetch._cookies("--exec"), [])
+        self.assertEqual(fetch._cookies("safari"), ["--cookies-from-browser", "safari"])
+
+    def test_colour_and_depth_survive_h265(self):
+        src = self.web / "hdr.mp4"
+        ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1", "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+           "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le", str(src))
+        v = media.probe(self.saved("hdr.mp4", "mp4-h265"))["video"]
+        self.assertEqual((v["profile"], v["color_transfer"], v["color_primaries"], v["color_space"]),
+                         ("Main 10", "smpte2084", "bt2020", "bt2020nc"))
+        v = media.probe(self.saved("hdr.mp4", "mp4-h264"))["video"]  # H.264 becomes SDR
+        self.assertEqual((v["pix_fmt"], v["color_transfer"], v["color_primaries"], v["color_space"]),
+                         ("yuv420p", "bt709", "bt709", "bt709"))
+
+    def test_selectors_parse(self):
+        meta = Path(self.dir.name) / "info.json"
+        fmt = lambda i, **k: {"format_id": i, "url": "http://127.0.0.1/x", "ext": "mp4", "protocol": "https", **k}  # noqa: E731
+        meta.write_text(json.dumps({"id": "x", "title": "x", "extractor": "x", "extractor_key": "Youtube", "webpage_url": "http://127.0.0.1/", "formats": [
+            fmt("stereo-opus", vcodec="none", acodec="opus", audio_channels=2, abr=129, tbr=129),
+            fmt("stereo-aac", vcodec="none", acodec="mp4a.40.2", audio_channels=2, abr=128, tbr=128),
+            fmt("surround", vcodec="none", acodec="mp4a.40.2", audio_channels=6, abr=388, tbr=388),
+            fmt("hd-h264", vcodec="avc1.64002A", acodec="none", width=1920, height=1080, tbr=3000),
+            fmt("uhd-vp9", vcodec="vp9", acodec="none", width=3840, height=2160, tbr=18000),
+            fmt("uhd-av1", vcodec="av01.0.13M.08", acodec="none", width=3840, height=2160, tbr=8000)]}))
+        want = {"mp4-h264": "uhd-vp9+stereo-aac", "mp4-h264 1080": "hd-h264+stereo-aac", "mp4-av1": "uhd-av1+stereo-aac", "mp4-h265": "uhd-av1+stereo-aac",
+                "mov-prores": "uhd-av1+stereo-opus", "wav": "stereo-opus", "m4a": "stereo-aac", "opus": "stereo-opus"}
+        for f, ids in want.items():
+            with self.subTest(f):
+                f, _, size = f.partition(" ")
+                r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f), *order(f, int(size or 0)),
+                                    "--print", "format_id"], capture_output=True, text=True)
+                self.assertEqual(r.stdout.strip(), ids, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

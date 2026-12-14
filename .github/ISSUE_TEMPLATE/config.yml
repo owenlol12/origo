@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A site isn't supported
+    url: https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md
+    about: Origo can save from the sites yt-dlp and gallery-dl support. Ask those projects for new ones.

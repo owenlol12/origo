@@ -1,0 +1,590 @@
+"""The queue: one job per link or file."""
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unicodedata
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from Foundation import NSURL, NSFileManager
+
+from . import archive, docs, fetch, media, tools
+from .formats import FORMATS, label
+
+JOBS = {}
+THREADS = {}  # job id -> the thread running it
+LOCK = threading.Lock()
+COVERS = tempfile.TemporaryDirectory(prefix=f"origo-covers-{os.getpid()}-")  # small artwork for the page
+ENDED = ("done", "error", "cancelled")
+HISTORY_LIMIT = 200
+READY = threading.Event()  # cleared while the downloaders are being updated, so no job starts halfway through
+READY.set()
+_history = None  # where finished jobs are kept between launches. Unset in tests.
+_covers = Path(COVERS.name)
+changed = lambda: None  # noqa: E731 - the app sets this to hear when a job starts or ends
+POOL = ThreadPoolExecutor(max_workers=3)
+ENCODER = threading.Lock()  # video encodes run one at a time; they share one hardware encoder
+
+
+def safe_name(text, limit=150):
+    """A title as a filename: readable, no path separators, not hidden, at most `limit` bytes."""
+    text = unicodedata.normalize("NFC", text or "")
+    text = re.sub(r"[/\\:]", "-", text)
+    text = re.sub(r"[\x00-\x1f\x7f]", "", text)
+    text = re.sub(r"\s+", " ", text).strip().lstrip(".")
+    return text.encode()[:limit].decode(errors="ignore").strip() or "Untitled"
+
+
+def save_as(src, folder, name, ext):
+    """Move a finished file into the folder without ever replacing an existing one."""
+    with LOCK:
+        n = 1
+        while True:
+            dst = Path(folder) / (f"{name}.{ext}" if n == 1 else f"{name} ({n}).{ext}")
+            if not os.path.lexists(dst):
+                os.rename(src, dst)
+                return dst
+            n += 1
+
+
+def submit(source, fmt_id, out_dir, opts, everything=False, browser=None):
+    """Queue a link, a local file given as a Path, or a list of Paths to put together in one file."""
+    job_id = uuid.uuid4().hex[:8]
+    local = not isinstance(source, str)
+    title = "" if not local else source.name if isinstance(source, Path) else f"{len(source)} items"
+    with LOCK:
+        JOBS[job_id] = {"url": "" if local else source, "title": title, "kind": FORMATS[fmt_id]["kind"],
+                        "label": label(fmt_id, opts), "status": "queued",
+                        "progress": 0, "files": [], "error": "", "note": "", "cover": 0, "offers": [], "speed": "", "left": 0,
+                        "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local, "format": fmt_id, "dir": out_dir,
+                                    "opts": opts, "everything": everything}}
+    changed()
+    POOL.submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
+    return job_id
+
+
+def retry(job_id, browser=None):
+    """Run a failed or cancelled job again, in place of the old one."""
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] not in ("error", "cancelled"):
+            return None
+        r = job["request"]
+    remove([job_id])
+    return submit(_source(r), r["format"], r["dir"], r["opts"], r["everything"], browser)
+
+
+def _source(request):
+    s = request["source"]
+    return s if not request["local"] else [Path(p) for p in s] if isinstance(s, list) else Path(s)
+
+
+def accept(job_id, offer, browser=None):
+    """Run a finished job again with something it offered: "surround", or "everything" in the link."""
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job or offer not in [o["id"] for o in job["offers"]]:
+            return None
+        job["offers"] = [o for o in job["offers"] if o["id"] != offer]
+        r = job["request"]
+    opts = {**r["opts"], "surround": True} if offer == "surround" else r["opts"]
+    return submit(_source(r), r["format"], r["dir"], opts, r["everything"] or offer == "everything", browser)
+
+
+def add_offer(job_id, offer, text, button):
+    with LOCK:
+        offers = JOBS[job_id]["offers"]
+        if offer not in [o["id"] for o in offers]:
+            offers.append({"id": offer, "text": text, "button": button})
+
+
+def clear(ids):
+    """Forget these finished jobs. The saved files stay where they are."""
+    with LOCK:
+        ended = [i for i in ids if i in JOBS and JOBS[i]["status"] in ENDED]
+    remove(ended)
+
+
+def remove(ids):
+    with LOCK:
+        for i in ids:
+            if i not in THREADS:  # a job that was just cancelled may still be winding down
+                JOBS.pop(i, None)
+                (_covers / f"{i}.jpg").unlink(missing_ok=True)
+    save_history()
+
+
+def open_history(folder):
+    """Bring back the finished jobs of earlier launches, and keep new ones in this folder."""
+    global _history, _covers
+    _history, _covers = Path(folder) / "history.json", Path(folder) / "covers"
+    _covers.mkdir(parents=True, exist_ok=True)
+    try:
+        old = json.loads(_history.read_text())
+        JOBS.update({i: j for i, j in old.items() if j["status"] in ENDED and j["request"]})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # none yet, or unreadable: start fresh
+    for i, job in JOBS.items():
+        if not (_covers / f"{i}.jpg").is_file():
+            job["cover"] = 0
+    for cover in _covers.glob("*.jpg"):
+        if cover.stem not in JOBS:
+            cover.unlink()
+
+
+def save_history():
+    if not _history:
+        return
+    with LOCK:
+        ended = [(i, j) for i, j in JOBS.items() if j["status"] in ENDED][-HISTORY_LIMIT:]
+        part = _history.with_suffix(".part")
+        part.write_text(json.dumps(dict(ended)))
+        os.replace(part, _history)
+
+
+def cancel(job_id):
+    """Stop a job. Files it already finished stay in the folder."""
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] in ENDED:
+            return
+        job["status"] = "cancelled"
+        if job_id in THREADS:  # still under the lock, so the thread can't have moved on to another job
+            tools.stop(THREADS[job_id])
+    changed()
+
+
+_cleared = set()  # folders already checked for leftovers
+
+
+def active():
+    with LOCK:
+        return sum(j["status"] not in ENDED for j in JOBS.values())
+
+
+def clear_leftovers(out_dir):
+    """Delete working folders from an Origo that crashed or was force quit. Each name holds its process id.
+
+    This runs with the first job in a folder, not when Origo opens, so macOS only asks about Downloads once it's needed.
+    """
+    with LOCK:
+        if out_dir in _cleared:
+            return
+        _cleared.add(out_dir)
+    for folder in [*Path(out_dir).glob(".origo-*"), *Path(tempfile.gettempdir()).glob("origo-covers-*")]:
+        pid = re.match(r"\.?origo-(?:covers-)?(\d+)-", folder.name)
+        if pid and folder.is_dir() and not folder.is_symlink() and not _alive(int(pid[1])):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def shut_down():
+    """Stop everything and clear working folders, so quitting is instant and leaves nothing behind."""
+    for job_id in list(JOBS):
+        cancel(job_id)
+    READY.set()
+    POOL.shutdown(wait=True, cancel_futures=True)
+    save_history()
+    COVERS.cleanup()
+
+
+def update(job_id, **kw):
+    with LOCK:
+        if JOBS[job_id]["status"] != "cancelled":
+            JOBS[job_id].update(kw)
+
+
+def add_file(job_id, path, specs, source):
+    with LOCK:
+        JOBS[job_id]["files"].append({"path": str(path), "name": path.name, "specs": specs, "source": source})
+
+
+def set_cover(job_id, src):
+    """Keep a small copy of the artwork, or of a frame, for the page. Decoration only, so it may fail quietly."""
+    dst = _covers / f"{job_id}.jpg"
+    part = dst.with_suffix(".part.jpg")
+    if media.make_cover(src, part):
+        os.replace(part, dst)
+        with LOCK:
+            JOBS[job_id]["cover"] += 1  # the number changes so the page knows to load it again
+
+
+def cover_path(job_id):
+    with LOCK:
+        known = job_id in JOBS
+    path = _covers / f"{job_id}.jpg"
+    return path if known and path.is_file() else None
+
+
+def public_jobs():
+    """Jobs without full paths, for the page."""
+    with LOCK:
+        return {jid: {**{k: v for k, v in j.items() if k != "request"},
+                      "files": [{k: v for k, v in f.items() if k != "path"} for f in j["files"]]}
+                for jid, j in JOBS.items()}
+
+
+def file_path(job_id, index):
+    """A finished file. Only files Origo saved are reachable."""
+    with LOCK:
+        files = JOBS.get(job_id, {}).get("files", [])
+        path = Path(files[index]["path"]) if 0 <= index < len(files) else None
+    return path if path and path.is_file() else None
+
+
+def run(job_id, source, fmt_id, out_dir, opts, everything, browser):
+    tools.begin()
+    try:
+        if not _take_turn(job_id):
+            return
+        clear_leftovers(out_dir)
+        if not isinstance(source, str):
+            with workspace(out_dir) as tmp:
+                if fmt_id == "zip":
+                    run_zip(job_id, source if isinstance(source, list) else [source], out_dir, tmp)
+                elif isinstance(source, list):
+                    run_join(job_id, source, out_dir, tmp)
+                else:
+                    run_file(job_id, source, fmt_id, out_dir, tmp, opts)
+            if opts.get("trash"):
+                trash(job_id, source if isinstance(source, list) else [source])
+        elif FORMATS[fmt_id]["kind"] == "image":
+            with workspace(out_dir) as tmp:
+                run_images(job_id, source, fmt_id, out_dir, tmp, everything, browser)
+        else:
+            run_streams(job_id, source, fmt_id, out_dir, opts, everything, browser)
+        update(job_id, status="done", progress=100)
+    except tools.Stopped:
+        pass
+    except media.MediaError as e:
+        update(job_id, status="error", error=str(e))
+    except Exception as e:  # noqa: BLE001 - a job must never vanish without saying why
+        update(job_id, status="error", error=f"Something went wrong: {e}")
+    finally:
+        with LOCK:
+            THREADS.pop(job_id, None)
+        save_history()
+        changed()
+
+
+def _take_turn(job_id):
+    """Wait for any update to finish, then mark the job as running. False if it was cancelled meanwhile."""
+    while True:
+        READY.wait()
+        with LOCK:
+            if JOBS[job_id]["status"] == "cancelled":
+                return False
+            if READY.is_set():  # still, now that nothing else can change it
+                THREADS[job_id] = threading.get_ident()
+                return True
+
+
+def pause_if_idle():
+    """Hold back new jobs, unless one is running. The updater calls this, and sets READY when it's done."""
+    with LOCK:
+        if THREADS:
+            return False
+        READY.clear()
+        return True
+
+
+def workspace(out_dir):
+    """A hidden working folder beside the output, so the final move is instant and nothing half-done shows."""
+    return _Workspace(out_dir)
+
+
+class _Workspace:
+    def __init__(self, out_dir):
+        self.out_dir = out_dir
+
+    def __enter__(self):
+        self.path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=self.out_dir))
+        return self.path
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
+    update(job_id, status="downloading")
+    items = fetch.list_items(url, everything, browser)
+    failed = []
+    for i, item in enumerate(items):
+        if len(items) > 1:
+            update(job_id, note=f"{i + 1} of {len(items)}")
+        try:
+            with workspace(out_dir) as tmp:
+                extra = run_stream(job_id, item, fmt_id, out_dir, tmp, opts, browser)
+        except media.MediaError as e:
+            if len(items) == 1:
+                raise
+            failed.append(str(e))
+    if len(failed) == len(items):
+        raise media.MediaError(failed[0])
+    if len(items) == 1:
+        update(job_id, note=extra)
+    else:
+        update(job_id, title="", note=f"{len(items) - len(failed)} of {len(items)} saved."
+               + (f" First problem: {failed[0]}" if failed else ""))
+
+
+def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser):
+    update(job_id, status="downloading", progress=0)
+    src, info = fetch.stream(url, fmt_id, tmp, opts, browser,
+                             on_title=lambda t: update(job_id, title=t),
+                             on_progress=lambda p, speed, left: update(job_id, progress=p, left=round(left),
+                                                                                        speed=f"{size(speed)}/s" if speed else ""),
+                             on_cover=lambda p: set_cover(job_id, p))
+    tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
+            "date": info.get("upload_date"), "comment": info.get("webpage_url") or url}
+    channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
+    note = finish(job_id, src, media.probe(src), info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels)
+    count = info.get("playlist_count") or 0
+    if count > 1:
+        add_offer(job_id, "everything", f"This is the first of {count} in that link.", f"Save all {count}")
+    return note
+
+
+def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels=0):
+    """Turn a source file into the chosen format and put it in the folder. Returns a note, if there's one to give."""
+    f, want = FORMATS[fmt_id], opts.get("resolution")
+    media.check_space(fmt_id, probed, out_dir, want)
+    out = tmp / f"out.{f['ext']}"
+    update(job_id, status="converting", progress=0, speed="", left=0)
+
+    def go():
+        media.convert(fmt_id, src, out, probed, opts, tags, on_progress=lambda p: update(job_id, progress=p))
+    if f["kind"] == "video" and probed["video"] and not media.copies_video(fmt_id, probed["video"], want):
+        with ENCODER:
+            go()
+    else:
+        go()
+    tools.check()
+    specs = media.describe(media.probe(out))
+    if f["kind"] == "audio":
+        source = media.describe({**probed, "video": None})
+    else:
+        source = media.describe(probed)
+        if not cover_path(job_id):
+            set_cover(job_id, out)
+    add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source)
+    channels = max(channels, (probed["audio"] or {}).get("channels", 0))
+    if channels > 2 and not opts.get("surround") and fmt_id != "mp3":
+        add_offer(job_id, "surround", f"Saved in stereo. The source also has {media.CHANNELS.get(channels, 'surround')}.", "Save in surround")
+    v = probed["video"]
+    if f["kind"] == "video" and want and min(v["width"], v["height"]) < want:
+        return f"The closest size without enlarging is {min(v['width'], v['height'])}p."
+    return ""
+
+
+def kind_of(path):
+    """What a local file is: folder, pdf, document, image or media."""
+    ext = path.suffix[1:].lower()
+    if path.is_dir() and ext != "rtfd":
+        return "folder"
+    if ext == "pdf":
+        return "pdf"
+    if ext in docs.DOC_EXTS or ext in docs.OTHER_APPS:
+        return "document"
+    return "image" if ext in fetch.IMAGE_EXTS or ext in fetch.APPLE_EXTS else "media"
+
+
+WRONG_KIND = {"folder": "That's a folder. Pick Zip, or add the files inside it.",
+              "document": "That's a document. Pick Document or Zip.",
+              "pdf": "That's a PDF. Pick Document, Image or Zip.",
+              "image": "That's an image. Pick Image or Zip.",
+              "media": "That isn't {}. Pick Video, Audio or Zip."}
+
+
+def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
+    """Convert a file that's already on this Mac."""
+    if not src.exists():
+        raise media.MediaError("That file has been moved or deleted.")
+    ext, want, kind = src.suffix[1:].lower(), FORMATS[fmt_id]["kind"], kind_of(src)
+    fits = {"document": ("document", "pdf"), "image": ("image", "pdf")}.get(want, ("media",))
+    if kind not in fits and not (ext == "gif" and want == "video"):  # a GIF can be either
+        raise media.MediaError(WRONG_KIND[kind].format("a document" if want == "document" else "an image"))
+    if want == "document":
+        return run_document(job_id, src, fmt_id, out_dir, tmp)
+    if kind == "pdf":
+        return run_pages(job_id, src, fmt_id, out_dir, tmp)
+    probed = media.probe(src)
+    if ext not in fetch.APPLE_EXTS and not probed["video"] and not probed["audio"]:
+        raise media.MediaError("Origo can't read that file.")
+    if ext in ("heic", "heif") and fmt_id == "heic" or ext not in fetch.APPLE_EXTS and media.already(fmt_id, src, probed, opts):
+        update(job_id, note="It's already in that format, so there was nothing to convert.")
+    elif kind == "image" and want == "image":
+        save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0, probed)
+    else:
+        update(job_id, note=finish(job_id, src, probed, src.stem, fmt_id, out_dir, tmp, opts, None))
+
+
+def size(n):
+    """Bytes as Finder shows them."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def pdf_specs(path):
+    n = docs.pages(path)
+    return f"{n} page{'s' * (n != 1)} · {size(path.stat().st_size)}"
+
+
+def run_document(job_id, src, fmt_id, out_dir, tmp):
+    ext = src.suffix[1:].lower()
+    if ext in docs.OTHER_APPS:
+        raise media.MediaError(f"Only {docs.OTHER_APPS[ext]} can open that. Export it from there.")
+    if ext == fmt_id and fmt_id != "txt":
+        return update(job_id, note="It's already in that format, so there was nothing to convert.")
+    update(job_id, status="converting")
+    out = tmp / f"out.{fmt_id}"
+    note = docs.convert(src, out, fmt_id, tmp, lambda p: update(job_id, progress=p))
+    tools.check()
+    if ext == fmt_id and out.read_bytes() == src.read_bytes():
+        return update(job_id, note="It's already plain UTF-8 text, so there was nothing to fix.")
+    specs = pdf_specs(out) if fmt_id == "pdf" else size(out.stat().st_size)
+    add_file(job_id, save_as(out, out_dir, safe_name(src.stem), fmt_id), specs, "")
+    update(job_id, note=note)
+
+
+def run_pages(job_id, src, fmt_id, out_dir, tmp):
+    """Save each page of a PDF as an image."""
+    if fmt_id == "pdf-image":
+        return update(job_id, note="It's already in that format, so there was nothing to convert.")
+    count = docs.pages(src)
+    for i in range(count):
+        tools.check()
+        update(job_id, status="converting", progress=100 * i / count, note=f"{i + 1} of {count}" if count > 1 else "")
+        page = tmp / f"page-{i}.png"
+        docs.page_image(src, i, page)
+        name = src.stem + (f" - page {i + 1:0{len(str(count))}}" if count > 1 else "")
+        save_image(job_id, page, name, fmt_id, out_dir, tmp, i, media.probe(page))
+    update(job_id, note="")
+
+
+def run_join(job_id, sources, out_dir, tmp):
+    """Put images, and any PDFs among them, into one PDF in the order they were added."""
+    parts = []
+    for i, src in enumerate(sources):
+        tools.check()
+        update(job_id, status="converting", progress=100 * i / len(sources))
+        if not src.exists():
+            raise media.MediaError(f"{src.name} has been moved or deleted.")
+        if kind_of(src) == "pdf":
+            parts.append(src)
+        elif kind_of(src) == "image":
+            part = tmp / f"part-{i}.pdf"
+            media.convert_image("pdf-image", readable(src, tmp, i), part)
+            parts.append(part)
+        else:
+            raise media.MediaError(f"{src.name} isn't an image or a PDF.")
+    out = tmp / "out.pdf"
+    docs.join(parts, out)
+    set_cover(job_id, readable(sources[0], tmp, "cover") if kind_of(sources[0]) == "image" else sources[0])
+    specs = pdf_specs(out)
+    add_file(job_id, save_as(out, out_dir, safe_name(sources[0].stem), "pdf"), specs, "")
+
+
+def run_zip(job_id, sources, out_dir, tmp):
+    update(job_id, status="converting")
+    out = tmp / "out.zip"
+    count, before = archive.make(sources, out, on_progress=lambda p: update(job_id, progress=p))
+    after = out.stat().st_size
+    saved = round(100 * (1 - after / before)) if before else 0
+    name = sources[0].name if sources[0].is_dir() else sources[0].stem
+    specs = f"{count} file{'s' * (count != 1)} · {size(after)}" + (f" · {saved}% smaller" if saved > 0 else "")
+    add_file(job_id, save_as(out, out_dir, safe_name(name if len(sources) == 1 else "Archive"), "zip"), specs, size(before))
+
+
+def trash(job_id, sources):
+    """Put originals in the Trash once their replacement is saved, unless something was left out of it."""
+    with LOCK:
+        job = JOBS[job_id]
+        if job["status"] == "cancelled" or not job["files"] or job["offers"]:
+            return
+        busy = {p for i, j in JOBS.items() if i != job_id and j["status"] not in ENDED and j["request"]["local"]
+                for p in ([j["request"]["source"]] if isinstance(j["request"]["source"], str) else j["request"]["source"])}
+        note = job["note"]
+    if note:  # pictures left out of a document, a smaller source, and so on
+        return update(job_id, note=f"{note} The original was kept.")
+    if any(str(p) in busy or not move_to_trash(p) for p in sources):
+        update(job_id, note="Some originals couldn't be moved to the Trash.")
+
+
+def move_to_trash(path):
+    return NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(NSURL.fileURLWithPath_(str(path)), None, None)[0]
+
+
+def readable(src, tmp, i):
+    """An image ffmpeg can read. Some kinds only macOS opens correctly, so those become a PNG first."""
+    if src.suffix[1:].lower() not in fetch.APPLE_EXTS:
+        return src
+    png = tmp / f"apple-{i}.png"
+    media.apple_image(src, png, "png")
+    return png
+
+
+def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed):
+    original, as_served = src, fmt_id == "original"
+    src = readable(src, tmp, i)
+    if src != original:
+        probed = media.probe(src)
+        probed["video"]["codec_name"] = {"heif": "HEIC"}.get(ext := original.suffix[1:].lower(), ext.upper())
+    if i == 0:
+        set_cover(job_id, src)
+    ext, out = FORMATS[fmt_id]["ext"] or original.suffix[1:].lower(), tmp / f"out-{i}"
+    if as_served or (probed["video"] or {}).get("codec_name") == FORMATS[fmt_id].get("image"):
+        # Already the right format: keep the exact file. A download is moved, so it never takes space twice.
+        (os.rename if original.is_relative_to(tmp) else shutil.copyfile)(original, out)
+    else:
+        out = out.with_suffix(f".{ext}")
+        media.convert_image(fmt_id, src, out)
+    source = media.describe(probed, image=True) or ext.upper()
+    if as_served:
+        specs = source
+    elif fmt_id == "pdf-image":
+        specs = size(out.stat().st_size)
+    elif fmt_id == "heic":  # ffprobe sees only one of its tiles
+        specs = f"HEIC · {probed['video']['width']}×{probed['video']['height']}"
+    else:
+        specs = media.describe(media.probe(out), image=True) or ext.upper()
+    add_file(job_id, save_as(out, out_dir, safe_name(name), ext), specs, source)
+    for used in (src, original):  # a big gallery shouldn't be on the disk twice
+        if used.is_relative_to(tmp):
+            used.unlink(missing_ok=True)
+
+
+def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
+    update(job_id, status="downloading")
+    found, note = fetch.images(url, tmp, everything, browser,
+                               on_count=lambda n, slow: update(job_id, note=f"{n} image{'s' * (n != 1)} so far" + (
+                                   ". The site is limiting downloads, so this will take a while." if slow else "")))
+    failed = []
+    for i, (src, name) in enumerate(found):
+        tools.check()
+        update(job_id, status="converting", progress=100 * i / len(found))
+        try:
+            save_image(job_id, src, name, fmt_id, out_dir, tmp, i, media.probe(src))
+        except media.MediaError as e:
+            failed.append(str(e))
+    if failed and len(failed) == len(found):
+        raise media.MediaError(failed[0])
+    if note and note.startswith("Stopped at"):
+        add_offer(job_id, "everything", note, "Save them all")
+        note = ""
+    update(job_id, note=" ".join(x for x in (note, f"{len(failed)} couldn't be converted." if failed else "") if x))

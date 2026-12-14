@@ -1,0 +1,327 @@
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const root = document.documentElement;
+const fail = (err) => { $('#msg').textContent = err.message; };
+const api = () => window.pywebview.api; // the methods of Api in app.py
+
+// ---------- what to make ----------
+let formats = [];
+// Links and Files keep their own choices, and so does every format: { mode, links: { kind, video, audio, image, <format>: {...} }, files: {...} }
+const memory = { mode: 'links', links: {}, files: {} };
+const mine = () => memory[memory.mode];
+let writing;
+const remember = () => { clearTimeout(writing); writing = setTimeout(() => api().save({ choices: memory }).catch(fail), 250); };
+const picked = (name) => document.querySelector(`input[name=${name}]:checked`)?.value;
+
+// Slide a group's bead to the chosen option.
+function settle(group, jump) {
+  const bead = group.querySelector('.bead'), on = group.querySelector('label:has(:checked)');
+  if (!on?.offsetWidth) return; // nothing picked, or not on screen
+  if (jump) bead.style.transition = 'none';
+  Object.assign(bead.style, { width: on.offsetWidth + 'px', height: on.offsetHeight + 'px', opacity: 1,
+    transform: `translate(${on.offsetLeft}px, ${on.offsetTop}px)` });
+  if (jump) { bead.offsetWidth; bead.style.transition = ''; }
+}
+const settleAll = (jump) => document.querySelectorAll('.pick').forEach((g) => settle(g, jump));
+
+const current = () => formats.find((f) => f.id === picked('format'));
+
+function showFormat(jump) {
+  const f = current(), was = (mine()[f.id] ??= {});
+  mine()[f.kind] = f.id; remember();
+  $('#detail').textContent = f.detail;
+  $('#choices').innerHTML = f.choices.map((c) => {
+    const on = c.options.some(([value]) => value === was[c.id]) ? was[c.id] : c.default;
+    return `<fieldset><legend>${{ resolution: 'Resolution', depth: 'Bit depth', rate: 'Sample rate', group: 'Make' }[c.id]}</legend>
+      <div class="pick bar small"><i class="bead"></i>${c.options.map(([value, label]) => `<label>
+        <input type="radio" name="${c.id}" value="${value}" ${value === on ? 'checked' : ''}><span>${esc(label)}</span></label>`).join('')}</div></fieldset>`;
+  }).join('');
+  $('#surroundRow').hidden = !f.surround;
+  $('#surround').checked = !!was.surround;
+  settle($('#formats'), jump === true);
+  document.querySelectorAll('#choices .pick').forEach((g) => settle(g, true));
+}
+function showKind(jump) {
+  const kind = picked('kind'), list = formats.filter((f) => f.kind === kind && !(memory.mode === 'files' ? f.linksOnly : f.filesOnly));
+  mine().kind = kind;
+  $('#everythingName').textContent = kind === 'image' ? 'Save the whole gallery' : 'Save the whole playlist or channel';
+  $('#everythingHelp').textContent = kind === 'image' ? 'Off stops at 50 images per link.' : 'Off saves one video per link.';
+  const on = list.find((f) => f.id === mine()[kind]) || list[0];
+  $('#formats').innerHTML = '<i class="bead"></i>' + list.map((f) => `<label>
+    <input type="radio" name="format" value="${f.id}" ${f === on ? 'checked' : ''}><b>${esc(f.name)}</b><small>${esc(f.codec)}</small></label>`).join('');
+  $('#formats').hidden = $('#formatLegend').hidden = list.length === 1; // a zip is a zip: nothing to pick
+  settle($('#kinds'), jump === true);
+  showFormat(true); count();
+}
+function showMode(jump) {
+  const files = memory.mode === 'files';
+  $(`input[name=mode][value=${memory.mode}]`).checked = true;
+  $('#links').hidden = files; $('#files').hidden = !files; $('#everythingRow').hidden = files; $('#trashRow').hidden = !files;
+  document.querySelectorAll('.local').forEach((l) => { l.hidden = !files; });
+  $('#trash').checked = !!memory.files.trash;
+  $('#everything').checked = !!memory.links.everything;
+  $(`input[name=kind][value=${mine().kind || 'video'}]`).checked = true;
+  $('#msg').textContent = '';
+  settle($('#modes'), jump === true);
+  showKind(true); count();
+}
+const setMode = (mode) => { memory.mode = mode; showMode(); remember(); };
+$('#modes').onchange = () => setMode(picked('mode'));
+$('#kinds').onchange = showKind;
+$('#formats').onchange = showFormat;
+$('#choices').onchange = (e) => {
+  const { name, value } = e.target;
+  mine()[current().id][name] = ['depth', 'group'].includes(name) ? value : Number(value);
+  remember(); settle(e.target.closest('.pick'));
+};
+$('#surround').onchange = (e) => { mine()[current().id].surround = e.target.checked; remember(); };
+$('#everything').onchange = (e) => { memory.links.everything = e.target.checked; remember(); };
+$('#trash').onchange = (e) => { memory.files.trash = e.target.checked; remember(); };
+addEventListener('resize', () => settleAll(true));
+
+// ---------- settings ----------
+let settings = {}, home = '';
+const switches = ['askEachTime', 'notify', 'autoUpdate'];
+function showSettings(s) {
+  settings = s;
+  const path = s.outDir.startsWith(home + '/') ? '~' + s.outDir.slice(home.length) : s.outDir;
+  $('#folderName').textContent = s.askEachTime ? 'Asks every time' : path;
+  $('#folderName').title = s.askEachTime ? '' : s.outDir;
+  $('#folderPath').textContent = path;
+  for (const id of switches) $('#' + id).checked = s[id];
+  $('#browser').value = s.browser;
+  $(`input[name=appearance][value=${s.appearance}]`).checked = true;
+  settle($('#appearance'));
+}
+const save = (change) => api().save(change).then(showSettings).catch(fail);
+// The Mac's own folder picker. Returns the chosen path, or null if it was cancelled.
+const chooseFolder = () => api().pick_folder();
+
+$('#change').onclick = $('#changeToo').onclick = async () => {
+  $('#msg').textContent = '';
+  try { const outDir = await chooseFolder(); if (outDir) await save({ outDir, askEachTime: false }); } catch (err) { fail(err); }
+};
+for (const id of switches) $('#' + id).onchange = (e) => save({ [id]: e.target.checked });
+$('#browser').onchange = (e) => save({ browser: e.target.value });
+$('#appearance').onchange = () => save({ appearance: picked('appearance') });
+
+function openSettings(open) {
+  $('#settings').hidden = !open; $('#saved').hidden = open;
+  if (open) { settle($('#appearance'), true); showUpdates(); }
+}
+$('#done').onclick = () => openSettings(false);
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') openSettings(false);
+  if (e.key === '/' && !e.target.matches('textarea, input') && !$('#search').hidden) { e.preventDefault(); $('#search').focus(); }
+});
+
+// ---------- updates ----------
+let updateTimer, updates = {};
+async function showUpdates() {
+  clearTimeout(updateTimer);
+  try {
+    const u = updates = await api().update_state(), busy = u.status === 'checking' || u.status === 'updating';
+    $('#updateText').textContent = u.text || `Origo ${u.version}`;
+    $('#versions').textContent = [u.text && `Origo ${u.version}`, ...Object.entries(u.tools).map((t) => t.join(' '))].filter(Boolean).join(', ');
+    $('#updateButton').textContent = u.restart ? 'Restart' : u.available.length ? 'Install' : 'Check now';
+    $('#updateButton').disabled = busy; $('#updateButton').hidden = busy;
+    $('#notice').hidden = !u.restart;
+    updateTimer = setTimeout(showUpdates, busy ? 700 : 60000);
+  } catch (err) { fail(err); }
+}
+const checkUpdates = (install) => api().check_updates(install).then(() => setTimeout(showUpdates, 150)).catch(fail);
+$('#updateButton').onclick = () => updates.restart ? api().restart().catch(fail) : checkUpdates(settings.autoUpdate || !!updates.available.length);
+$('#notice button').onclick = () => api().restart().catch(fail);
+
+// ---------- files to convert ----------
+let files = []; // { path, name }
+function showFiles() {
+  $('#list').innerHTML = files.map((f, i) => `<li><span title="${esc(f.path)}">${esc(f.name)}</span>
+    <button type="button" class="pill" data-drop="${i}" aria-label="Remove ${esc(f.name)}">Remove</button></li>`).join('');
+  count();
+}
+function addFiles(more) { // app.py calls this too, when files are dropped on the window or the Dock icon
+  if (more.length && memory.mode !== 'files') setMode('files');
+  const suits = { folder: ['zip'], document: ['document', 'zip'], pdf: ['image', 'document', 'zip'], image: ['image', 'zip'], media: ['video', 'audio', 'zip'] };
+  if (more.length && !files.length && !suits[more[0].kind].includes(picked('kind'))) { // pick a type that can work
+    $(`input[name=kind][value=${suits[more[0].kind][0]}]`).checked = true; showKind();
+  }
+  files.push(...more.filter((f) => !files.some((g) => g.path === f.path)));
+  showFiles();
+}
+$('#choose').onclick = async () => {
+  $('#msg').textContent = '';
+  try { addFiles(await api().pick_files()); } catch (err) { fail(err); }
+};
+$('#list').onclick = (e) => {
+  if (e.target.dataset.drop === undefined) return;
+  files.splice(e.target.dataset.drop, 1); showFiles();
+};
+const holdsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+let depth = 0;
+addEventListener('dragenter', (e) => { if (holdsFiles(e)) { depth++; root.classList.add('dragging'); if (memory.mode !== 'files') setMode('files'); } });
+addEventListener('dragleave', (e) => { if (holdsFiles(e) && --depth <= 0) { depth = 0; root.classList.remove('dragging'); } });
+addEventListener('dragover', (e) => { if (holdsFiles(e)) e.preventDefault(); });
+addEventListener('drop', (e) => {
+  if (!holdsFiles(e)) return;
+  e.preventDefault(); depth = 0; root.classList.remove('dragging'); // app.py gets the same drop, with the real paths
+});
+
+// ---------- starting ----------
+const links = $('#links');
+function count() {
+  const some = memory.mode === 'files', n = some ? files.length : new Set(links.value.split(/\s+/).filter((w) => /^https?:\/\//.test(w))).size;
+const zip = some && picked('kind') === 'zip', what = zip ? 'item' : some ? 'file' : 'link';
+  $('#goText').textContent = (zip ? 'Zip' : some ? 'Convert' : 'Download') + (n > 1 || (zip && n) ? ` ${n} ${what}${n > 1 ? 's' : ''}` : '');
+}
+links.oninput = count;
+// Return starts a new line, so Cmd+Return starts the work, from anywhere.
+addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.metaKey) { e.preventDefault(); if (!$('#go').disabled) $('#f').requestSubmit(); } });
+// Pasting a link works wherever the cursor is.
+addEventListener('paste', (e) => {
+  const text = e.clipboardData.getData('text');
+  if (e.target.matches('textarea, [type=search]') || !/https?:\/\//.test(text)) return;
+  e.preventDefault(); setMode('links');
+  links.value = (links.value.trim() + '\n' + text.trim()).trim() + '\n'; count();
+});
+$('#f').onsubmit = async (e) => {
+  e.preventDefault();
+  $('#msg').textContent = '';
+  $('#go').disabled = true;
+  try {
+    const outDir = settings.askEachTime ? await chooseFolder() : undefined;
+    if (outDir !== null) { // null means the picker was cancelled: do nothing
+      const f = current(), what = { ...mine()[f.id], format: f.id, outDir };
+      if (memory.mode === 'files') {
+        await api().convert({ ...what, files: files.map((x) => x.path) });
+        files = []; showFiles();
+      } else {
+        await api().download({ ...what, links: links.value, everything: $('#everything').checked });
+        links.value = '';
+      }
+      await poll();
+    }
+  } catch (err) { fail(err); }
+  $('#go').disabled = false; count();
+};
+
+// ---------- saved ----------
+const ended = (j) => ['done', 'error', 'cancelled'].includes(j.status);
+const states = { queued: 'Waiting', downloading: 'Downloading', converting: 'Converting', done: 'Done', error: 'Failed', cancelled: 'Cancelled' };
+const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+const art = { audio: icon('M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4'), video: icon('M8 5.5v13l11-6.5z'),
+  image: icon('M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4'), document: icon('M6 3h8l4 4v14H6zM9 12h6M9 16h6'), zip: icon('M5 4h14v16H5zM12 4v3M12 9v2M12 13v2') };
+
+// The same three icons as Safari's downloads: show in Finder, stop, and try again.
+const button = (what, data, d) => `<button type="button" class="act" title="${what}" aria-label="${what}" ${data}>${icon(d)}</button>`;
+const find = (id, i) => button('Show in Finder', `data-reveal="${id}" data-index="${i}"`, 'M10.5 4a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13M15.2 15.2L20 20');
+
+// A row is a picture, three lines of text exactly as tall as the picture, and one button. Anything extra goes underneath.
+function row(id, j) {
+  const left = j.left >= 3600 ? `${Math.floor(j.left / 3600)}h ${Math.floor(j.left % 3600 / 60)}m left` : j.left >= 60 ? `${Math.round(j.left / 60)}m left` : j.left ? `${j.left}s left` : '';
+  const one = j.files.length === 1, over = ended(j), first = j.files[0];
+  const pct = !over && j.status !== 'queued' && j.progress > 0 ? ` ${Math.round(j.progress)}%` : '';
+  const name = (one && first.name) || j.title || j.url.replace(/^https?:\/\/(www\.)?/, '');
+  const line = (list, kind = '') => `<div class="meta ${kind}" title="${esc(list.join(', '))}">${list.map((t) => `<span>${esc(t)}</span>`).join('')}</div>`;
+  const second = first ? first.specs.split(' · ') : over ? j.label : [...j.label, j.speed, left].filter(Boolean);
+  const third = !over ? `<div class="track"><i style="transform:scaleX(${j.progress / 100})"></i></div>`
+    : j.status === 'cancelled' ? line(['Cancelled'])
+    : j.error ? `<div class="meta bad wrap">${esc(j.error)}</div>`
+    : first?.source && first.source !== first.specs ? line(`From ${first.source}`.split(' · ')) : '';
+  return `<div class="art">${j.cover ? `<img src="${covers.get(id)?.src || ''}" alt="">` : art[j.kind] || art.video}</div>
+  <div class="text">
+    <div class="name"><b title="${esc(j.url || name)}">${esc(name)}</b>${over ? '' : `<span class="meta">${states[j.status]}${pct}</span>`}</div>
+    ${line(second)}${third}
+  </div>
+  ${!over ? button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')
+    : j.status !== 'done' ? button('Try again', `data-retry="${id}"`, 'M19 12a7 7 0 1 1-2.2-5.1M17 3v4h-4') : one ? find(id, 0) : '<span></span>'}
+  ${j.note ? `<div class="more meta wrap">${esc(j.note)}</div>` : ''}
+  ${(over && j.offers || []).map((o) => `<div class="more"><span class="meta wrap">${esc(o.text)}</span>
+    <button type="button" class="pill" data-accept="${id}" data-offer="${o.id}">${esc(o.button)}</button></div>`).join('')}
+  ${one ? '' : j.files.map((f, i) => `<div class="more"><span class="file" title="${esc(f.name)}">${esc(f.name)}</span>${find(id, i)}</div>`).join('')}`;
+}
+$('#jobs').onclick = (e) => {
+  const { reveal, index, cancel, retry, accept, offer } = e.target.closest('button')?.dataset || {};
+  if (reveal) api().reveal(reveal, Number(index)).catch(fail);
+  if (cancel) api().cancel(cancel).then(poll).catch(fail);
+  if (accept) api().accept(accept, offer).then(poll).catch(fail);
+  if (retry) api().retry(retry).then(poll).catch(fail);
+};
+
+function search() {
+  const words = $('#search').value.toLowerCase().split(/\s+/);
+  for (const { el } of shown.values()) el.hidden = !words.every((w) => el.textContent.toLowerCase().includes(w));
+}
+$('#search').oninput = search;
+
+// Clearing only forgets the list, never the files, and can be undone for a few seconds.
+let clearing = [], clearTimer;
+async function forget() {
+  clearTimeout(clearTimer); $('#toast').hidden = true;
+  const ids = clearing;
+  if (ids.length) await api().clear(ids).catch(fail);
+  clearing = clearing.filter((id) => !ids.includes(id));
+}
+async function clearFinished() {
+  await forget();
+  clearing = [...shown].filter(([, r]) => ['done', 'error', 'cancelled'].includes(r.status)).map(([id]) => id);
+  if (!clearing.length) return;
+  $('#toastText').textContent = `Cleared ${clearing.length} from the list`; $('#toast').hidden = false;
+  clearTimer = setTimeout(forget, 6000);
+  poll();
+}
+$('#undo').onclick = () => { clearTimeout(clearTimer); clearing = []; $('#toast').hidden = true; started = false; poll(); };
+
+const covers = new Map(); // job id -> { v, src }
+const shown = new Map(); // job id -> { el, html, status }
+let timer, started = false;
+async function poll() {
+  clearTimeout(timer);
+  let again = true;
+  try {
+    const all = (await api().jobs()).filter(([id]) => !clearing.includes(id));
+    for (const [id, { el }] of shown) if (!all.some(([i]) => i === id)) { el.remove(); shown.delete(id); covers.delete(id); }
+    $('#empty').hidden = all.length > 0; $('#search').hidden = all.length < 6;
+    if (all.length < 6) $('#search').value = '';
+    for (const [id, j] of all) {
+      if (j.cover && covers.get(id)?.v !== j.cover) covers.set(id, { v: j.cover, src: await api().cover(id) });
+      let was = shown.get(id);
+      if (!was) {
+        was = { el: document.createElement('li'), status: j.status };
+        was.el.className = started ? 'job new' : 'job'; $('#jobs').prepend(was.el); shown.set(id, was);
+      }
+      const html = row(id, j);
+      if (html !== was.html) was.el.innerHTML = was.html = html; // leave unchanged rows alone, so focus stays put
+      if (started && was.status !== j.status && ended(j)) $('#status').textContent = `${j.title || 'Download'}: ${states[j.status]}`;
+      was.status = j.status;
+    }
+    search();
+    again = all.some(([, j]) => !ended(j));
+    started = true;
+  } catch (err) { fail(err); }
+  clearTimeout(timer);
+  if (again) timer = setTimeout(poll, document.hidden ? 3000 : 700); // slower while the window is covered
+}
+addEventListener('visibilitychange', () => { if (!document.hidden && started) poll(); });
+
+// ---------- start ----------
+// The toolbar and the menus, from app.py.
+function command(name) {
+  if (name === 'settings') openSettings($('#settings').hidden);
+  if (name === 'check_updates') { openSettings(true); checkUpdates(settings.autoUpdate); }
+  if (name === 'clear') { openSettings(false); clearFinished(); }
+  if (name === 'links') { setMode('links'); links.focus(); }
+  if (name === 'files') { setMode('files'); $('#choose').click(); }
+}
+async function start() {
+  try {
+    const r = await api().begin();
+    formats = r.formats;
+    Object.assign(memory, r.settings.choices);
+    home = r.home; showSettings(r.settings); showMode(true); settleAll(true); poll(); showUpdates();
+    if (r.files.length) addFiles(r.files);
+  } catch (err) { fail(err); }
+}
+// Right-clicking only does something useful in the links box.
+addEventListener('contextmenu', (e) => { if (!e.target.matches('textarea, [type=search]')) e.preventDefault(); });
+if (window.pywebview?.api?.begin) start(); else addEventListener('pywebviewready', start);

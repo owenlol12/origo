@@ -1,0 +1,25 @@
+name: Something doesn't work
+description: A download or conversion failed, or the app misbehaved
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include the exact message Origo showed, and the link or kind of file. Don't post private links.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Format you chose
+      placeholder: MP4, H.265, 1080p
+  - type: input
+    attributes:
+      label: Versions
+      description: From Settings in Origo, plus your macOS version.
+    validations:
+      required: true
+  - type: checkboxes
+    attributes:
+      label: Before you send this
+      options:
+        - label: I pressed Check now in Settings and tried again. Sites change often, and an update usually fixes it.
+          required: true

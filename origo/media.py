@@ -1,0 +1,299 @@
+"""Reading media files with ffprobe and converting them with ffmpeg."""
+import json
+import shutil
+import subprocess
+
+from . import tools
+from .formats import FORMATS
+
+CODEC_NAMES = {"hevc": "H.265", "h264": "H.264", "av1": "AV1", "vp9": "VP9", "prores": "ProRes 422",
+               "aac": "AAC", "opus": "Opus", "mp3": "MP3", "alac": "ALAC", "flac": "FLAC", "vorbis": "Vorbis",
+               "ac3": "AC-3", "eac3": "E-AC-3", "mjpeg": "JPG", "png": "PNG", "webp": "WebP", "gif": "GIF", "tiff": "TIFF"}
+PRORES_BITS_PER_PIXEL = 2.4  # Apple's ProRes 422 target: 147 Mbps at 1920x1080, 29.97 fps
+
+
+class MediaError(Exception):
+    """A problem worth showing to the user as written."""
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+                       capture_output=True, text=True)
+    data = json.loads(r.stdout or "{}")
+    streams = data.get("streams", [])
+    cover = lambda s: s.get("disposition", {}).get("attached_pic")  # noqa: E731
+    return {
+        "video": next((s for s in streams if s["codec_type"] == "video" and not cover(s)), None),
+        "audio": next((s for s in streams if s["codec_type"] == "audio"), None),
+        "format": data.get("format", {}),
+    }
+
+
+def _ratio(text):
+    try:
+        a, b = (text or "0/1").split("/")
+        return float(a) / float(b)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def duration(info):
+    for s in (info["format"], info["video"] or {}, info["audio"] or {}):
+        try:
+            return float(s["duration"])
+        except (KeyError, ValueError):
+            pass
+    return 0.0
+
+
+def bits(stream):
+    """Bit depth of a PCM or FLAC stream."""
+    return int(stream.get("bits_per_raw_sample") or 0) or int(stream.get("bits_per_sample") or 0)
+
+
+CHANNELS = {1: "mono", 2: "stereo", 6: "5.1 surround", 8: "7.1 surround"}
+
+
+def describe(info, image=False):
+    """What a file really is, e.g. 'H.265 · 3840×2160 · 60 fps · 31.0 Mbps · AAC · 48 kHz · stereo'."""
+    v, a, out = info["video"], info["audio"], []
+    if v:
+        out += [CODEC_NAMES.get(v["codec_name"], v["codec_name"]), f"{v['width']}×{v['height']}"]
+        if not image:
+            fps = _ratio(v.get("avg_frame_rate"))
+            if fps:
+                out.append(f"{fps:.2f}".rstrip("0").rstrip(".") + " fps")
+            rate = int(v.get("bit_rate") or info["format"].get("bit_rate") or 0)
+            if rate:
+                out.append(f"{rate / 1e6:.1f} Mbps" if rate >= 1e6 else f"{round(rate / 1000)} kbps")
+    if a and not image:
+        name = a["codec_name"]
+        if name.startswith("pcm_"):
+            out.append("PCM 32-bit float" if name.startswith("pcm_f32") else f"PCM {bits(a)}-bit")
+        else:
+            out.append(CODEC_NAMES.get(name, name) + (f" {bits(a)}-bit" if name == "flac" else ""))
+            rate = int(a.get("bit_rate") or (0 if v else info["format"].get("bit_rate")) or 0)
+            if rate and name != "flac":
+                out.append(f"{round(rate / 1000)} kbps")
+        out.append(f"{int(a['sample_rate']) / 1000:g} kHz")
+        out.append(CHANNELS.get(a["channels"], f"{a['channels']} channels"))
+    return " · ".join(out)
+
+
+def constant_fps(v):
+    """The frame rate if it's steady, so web timestamps rounded to 1 ms don't reach an editor as variable."""
+    r, avg = _ratio(v.get("r_frame_rate")), _ratio(v.get("avg_frame_rate"))
+    return v["r_frame_rate"] if 0 < r <= 240 and avg and abs(r - avg) / r < 0.01 else None
+
+
+def _colour(v):
+    args = []
+    for key, flag in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
+                      ("color_space", "-colorspace"), ("color_range", "-color_range")):
+        if v.get(key) and v[key] not in ("unknown", "reserved"):
+            args += [flag, v[key]]
+    return args
+
+
+def _needs_scaling(v, resolution):
+    return bool(resolution) and min(v["width"], v["height"]) > resolution
+
+
+def to_sdr(fmt_id, v):
+    """H.264 is an SDR format here: few players show HDR H.264 correctly. Every other format keeps HDR."""
+    return fmt_id in ("mp4-h264", "gif") and v.get("color_transfer") in ("smpte2084", "arib-std-b67")
+
+
+def copies_video(fmt_id, v, resolution=0):
+    """True if the source video already is what was asked for, so it can be kept bit for bit."""
+    depth_ok = {"h264": ("yuv420p", "yuvj420p"), "hevc": ("yuv420p", "yuvj420p", "yuv420p10le"),
+                "av1": ("yuv420p", "yuv420p10le"), "vp9": ("yuv420p", "yuv420p10le")}
+    codec = FORMATS[fmt_id]["video"]
+    return v["codec_name"] == codec and v.get("pix_fmt") in depth_ok.get(codec, ()) and not _needs_scaling(v, resolution)
+
+
+def _video_args(fmt_id, v, resolution):
+    if copies_video(fmt_id, v, resolution):
+        return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if fmt_id == "mp4-h265" else [])
+    deep = any(x in v.get("pix_fmt", "") for x in ("10", "12", "16"))
+    args = {
+        "mov-prores": ["-c:v", "prores_videotoolbox", "-allow_sw", "1", "-profile:v", "standard", "-pix_fmt", "p210le"],
+        "mp4-h265": ["-c:v", "hevc_videotoolbox", "-allow_sw", "1", "-q:v", "85", "-profile:v", "main10" if deep else "main",
+                     "-pix_fmt", "p010le" if deep else "nv12", "-tag:v", "hvc1"],
+        "mp4-h264": ["-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p"],
+        "mp4-av1": ["-c:v", "libsvtav1", "-crf", "20", "-preset", "8", "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
+        "webm": ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-cpu-used", "3",
+                 "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
+        "gif": ["-c:v", "gif", "-loop", "0"],
+    }[fmt_id]
+    filters = []
+    if _needs_scaling(v, resolution):  # by the short side, so a tall 1080p video is 1080 wide
+        filters.append(f"scale='if(gt(iw,ih),-2,{resolution})':'if(gt(iw,ih),{resolution},-2)':flags=lanczos")
+    elif v["width"] % 2 or v["height"] % 2:
+        filters.append("crop=trunc(iw/2)*2:trunc(ih/2)*2")
+    colour = _colour(v)
+    if to_sdr(fmt_id, v):  # tone-mapped by macOS, so it looks the same as Apple's own conversion
+        filters.append("format=p010le,hwupload,scale_vt=color_matrix=bt709:color_primaries=bt709:"
+                       "color_transfer=bt709,hwdownload,format=p010le,format=yuv420p")
+        colour = _colour(dict.fromkeys(("color_primaries", "color_transfer", "color_space"), "bt709"))
+    if fmt_id == "gif":  # its own 256 colours, picked from the clip
+        rate = min(20, round(_ratio(v.get("avg_frame_rate")) or 20))
+        filters += [f"fps={rate}", "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"]
+        return args + ["-vf", ",".join(filters)]
+    if filters:
+        args += ["-vf", ",".join(filters)]
+    fps = constant_fps(v)
+    return args + (["-fps_mode", "cfr", "-r", fps] if fps else []) + colour
+
+
+def _audio_args(fmt_id, a, opts):
+    f, depth, rate = FORMATS[fmt_id], opts.get("depth", "24"), opts.get("rate")
+    codec = "pcm" if fmt_id == "mov-prores" else f.get("audio", "aac")
+    downmix = a["channels"] > 2 and (not opts.get("surround") or codec == "mp3")
+    if codec == a["codec_name"] and codec in ("aac", "opus", "mp3") and not downmix:
+        return ["-c:a", "copy"]
+    wide = a["channels"] > 2 and not downmix
+    if codec == "pcm":
+        end = "be" if f["ext"] == "aiff" else "le"
+        args = ["-c:a", {"16": "pcm_s16", "24": "pcm_s24", "32f": "pcm_f32"}[depth] + end]
+    else:
+        args = {"aac": ["-c:a", "aac_at", "-b:a", "640k" if wide else "320k"],
+                "opus": ["-c:a", "libopus", "-b:a", "510k" if wide else "256k"],
+                "mp3": ["-c:a", "libmp3lame", "-b:a", "320k"],
+                "flac": ["-c:a", "flac", *(["-sample_fmt", "s16"] if depth == "16" else
+                                           ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])]}[codec]
+    if downmix:
+        args += ["-ac", "2"]
+    resample, chain = [], []
+    if codec == "aac" and int(a["sample_rate"]) > 48000:  # the most Apple's AAC encoder takes
+        rate = 44100 if int(a["sample_rate"]) % 44100 == 0 else 48000
+    if rate and int(a["sample_rate"]) != rate:
+        resample += [str(rate), "filter_size=128", "phase_shift=14", "cutoff=0.97"]
+    if depth == "16" and codec in ("pcm", "flac") and (resample or a.get("sample_fmt") not in ("s16", "s16p")):
+        resample += ["osf=s16", "dither_method=triangular"]
+    if resample:
+        chain.append("aresample=" + ":".join(resample))
+    if codec == "opus" and wide:
+        chain.append("aformat=channel_layouts=5.1|7.1|quad|5.0")
+    return args + (["-af", ",".join(chain)] if chain else [])
+
+
+def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None):
+    """The ffmpeg command that turns a file into the chosen format. tags=None keeps the file's own tags."""
+    f, v, a, opts = FORMATS[fmt_id], info["video"], info["audio"], opts or {}
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y"]
+    if v and f["kind"] == "video" and to_sdr(fmt_id, v):
+        cmd += ["-init_hw_device", "videotoolbox=vt"]
+    cmd += ["-i", str(src)]
+
+    if f["kind"] == "audio":
+        if not a:
+            raise MediaError("There's no sound in that. Pick a video format instead.")
+        cmd += ["-map", f"0:{a['index']}", "-vn"]
+    else:
+        if not v:
+            raise MediaError("There's no video in that. Pick an audio format instead.")
+        cmd += ["-map", f"0:{v['index']}", *(["-map", f"0:{a['index']}"] if a and fmt_id != "gif" else []),
+                *_video_args(fmt_id, v, opts.get("resolution"))]
+    if a and fmt_id != "gif":
+        cmd += _audio_args(fmt_id, a, opts)
+
+    if tags is not None:
+        cmd += ["-map_metadata", "-1"]
+        for k, val in tags.items():
+            if val:
+                cmd += ["-metadata", f"{k}={val}"]
+    if f["ext"] in ("mp4", "mov", "m4a"):
+        cmd += ["-movflags", "+faststart"]
+    if f["ext"] == "wav":
+        cmd += ["-rf64", "auto"]
+    if f["ext"] == "aiff":
+        cmd += ["-write_id3v2", "1"]
+    return cmd + ["-progress", "pipe:1", "-nostats", str(dst)]
+
+
+def check_space(fmt_id, info, folder, resolution=0):
+    """Stop before a ProRes file fills the disk."""
+    v = info["video"]
+    if fmt_id != "mov-prores" or not v:
+        return
+    size = v["width"] * v["height"]
+    if _needs_scaling(v, resolution):
+        size *= (resolution / min(v["width"], v["height"])) ** 2
+    need = size * _ratio(v.get("avg_frame_rate")) * PRORES_BITS_PER_PIXEL * duration(info) / 8
+    free = shutil.disk_usage(folder).free
+    if need * 1.1 > free:
+        raise MediaError(f"This ProRes file needs about {need / 1e9:.0f} GB, and only {free / 1e9:.0f} GB is free.")
+
+
+def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct: None):
+    cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags)
+    total = duration(info)
+
+    def line(text):
+        key, _, val = text.partition("=")
+        if key == "out_time_us" and val.isdigit() and total:
+            on_progress(min(99.0, int(val) / 1e4 / total))
+    code, log = tools.run(cmd, line)
+    if code:
+        why = [x for x in log if " " in x and not x.startswith(("bitrate=", "speed=", "fps="))]
+        raise MediaError("Couldn't convert that file. " + (why[-1][:200] if why else ""))
+
+
+def already(fmt_id, src, info, opts):
+    """True if a file is exactly what was asked for, so converting it would only make a second copy."""
+    f, v, a = FORMATS[fmt_id], info["video"], info["audio"]
+    ext = {"jpeg": "jpg", "tif": "tiff", "aif": "aiff", "heif": "heic"}.get(src.suffix[1:].lower(), src.suffix[1:].lower())
+    if ext != f["ext"]:
+        return False
+    if f["kind"] == "image":
+        return fmt_id != "pdf-image" and v["codec_name"] == f["image"]
+    if f["kind"] == "video" and (fmt_id == "gif" or not v or not copies_video(fmt_id, v, opts.get("resolution"))):
+        return False
+    if not a:
+        return f["kind"] == "video"
+    if f.get("audio") in ("pcm", "flac"):
+        depth = "32f" if a["codec_name"].startswith("pcm_f32") else str(bits(a))
+        same = a["codec_name"].startswith(f["audio"]) and depth == opts["depth"] and opts["rate"] in (0, int(a["sample_rate"]))
+        return same and (a["channels"] <= 2 or bool(opts.get("surround")))
+    return _audio_args(fmt_id, a, opts) == ["-c:a", "copy"]
+
+
+def to_png(src, dst, flatten=False):
+    """Save an image as PNG, with its colour profile kept and any rotation applied."""
+    white = ["-filter_complex", "[0:v]format=rgba,split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];"
+             "[w][b]overlay=format=rgb,format=rgb24"] if flatten else []
+    code, log = tools.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(src), *white,
+                           "-frames:v", "1", "-update", "1", str(dst)])
+    if code:
+        raise MediaError("Couldn't read that image. " + (log[-1][:200] if log else ""))
+
+
+def apple_image(src, dst, kind):
+    """Convert an image with macOS's own tool, which keeps colour profiles that ffmpeg drops."""
+    best = {"jpeg": ["-s", "formatOptions", "100"], "heic": ["-s", "formatOptions", "90"],
+            "tiff": ["-s", "formatOptions", "lzw"]}.get(kind, [])
+    code, _ = tools.run(["sips", "-s", "format", kind, *best, str(src), "--out", str(dst)])
+    if code or not dst.is_file():
+        raise MediaError("Couldn't read that image.")
+
+
+def convert_image(fmt_id, src, dst):
+    if fmt_id == "png":
+        return to_png(src, dst)
+    flat = dst.with_name(dst.stem + "-flat.png")
+    to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"))  # these have no transparency, so it goes onto white
+    if fmt_id == "webp":
+        code, _ = tools.run(["cwebp", "-quiet", "-mt", "-q", "90", "-metadata", "icc", str(flat), "-o", str(dst)])
+        if code:
+            raise MediaError("Couldn't save that as WebP. The largest a WebP can be is 16,383 pixels across.")
+    else:
+        apple_image(flat, dst, {"jpg": "jpeg", "pdf-image": "pdf"}.get(fmt_id, fmt_id))
+    flat.unlink()
+
+
+def make_cover(src, dst):
+    """Save a JPG of at most 320 px from an image, or from the first frame of a video."""
+    code, _ = tools.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0", "-frames:v", "1",
+                         "-update", "1", "-vf", "scale='min(320,iw)':-2", "-q:v", "4", "-pix_fmt", "yuvj420p", str(dst)])
+    return code == 0

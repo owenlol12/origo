@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Origo</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; img-src data:">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<form id="f" aria-label="What to save">
+  <div class="scroll">
+    <div class="pick bar" id="modes" role="radiogroup" aria-label="What to work with">
+      <i class="bead"></i>
+      <label><input type="radio" name="mode" value="links"><span>Links</span></label>
+      <label><input type="radio" name="mode" value="files"><span>Files</span></label>
+    </div>
+
+    <textarea id="links" aria-label="Links" placeholder="Paste links, one per line" spellcheck="false"></textarea>
+    <div id="files" hidden>
+      <button type="button" class="choose" id="choose"><b>Choose files</b><span>or drop them anywhere</span></button>
+      <ul id="list"></ul>
+    </div>
+
+    <div class="pick bar" id="kinds" role="radiogroup" aria-label="Type">
+      <i class="bead"></i>
+      <label><input type="radio" name="kind" value="video"><span>Video</span></label>
+      <label><input type="radio" name="kind" value="audio"><span>Audio</span></label>
+      <label><input type="radio" name="kind" value="image"><span>Image</span></label>
+      <label class="local"><input type="radio" name="kind" value="document"><span>Doc</span></label>
+      <label class="local"><input type="radio" name="kind" value="zip"><span>Zip</span></label>
+    </div>
+    <fieldset><legend id="formatLegend">Format</legend><div class="pick grid" id="formats"></div><p class="hint" id="detail"></p></fieldset>
+    <div id="choices"></div>
+    <label class="row" id="everythingRow"><span><span id="everythingName"></span><small id="everythingHelp"></small></span><input type="checkbox" class="switch" id="everything"></label>
+    <label class="row" id="surroundRow"><span>Keep surround sound<small>Off saves stereo, right for headphones and most speakers. If there was surround, Origo tells you.</small></span><input type="checkbox" class="switch" id="surround"></label>
+    <label class="row" id="trashRow"><span>Move originals to the Trash<small>Only after the new file is saved and checked.</small></span><input type="checkbox" class="switch" id="trash"></label>
+  </div>
+  <div class="finish">
+    <p class="msg" id="msg" role="alert"></p>
+    <div class="folder">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.3c.6 0 1.2.25 1.6.7L11.7 7h6.8A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/></svg>
+      <span><small>Save to</small><b id="folderName"></b></span>
+      <button type="button" class="pill" id="change">Change</button>
+    </div>
+    <button class="go" id="go"><span id="goText">Download</span><kbd aria-hidden="true">⌘↩</kbd></button>
+  </div>
+</form>
+
+<main>
+  <section id="saved" aria-labelledby="savedTitle">
+    <header><h1 id="savedTitle">Saved</h1><input type="search" id="search" placeholder="Search" aria-label="Search saved files" hidden></header>
+    <p class="notice" id="notice" hidden><span>Origo was updated.</span><button type="button" class="pill" data-restart>Restart</button></p>
+    <div class="panel">
+    <div class="empty" id="empty"><b>Nothing saved yet</b><span>Paste a link, or drop files here to convert them.</span></div>
+    <ul id="jobs"></ul>
+    </div>
+  </section>
+
+  <section id="settings" aria-labelledby="settingsTitle" hidden>
+    <header><h1 id="settingsTitle">Settings</h1><button type="button" class="pill" id="done">Done</button></header>
+    <div class="groups">
+      <div class="group">
+        <div class="row"><span>Appearance</span>
+          <div class="pick bar" id="appearance" role="radiogroup" aria-label="Appearance">
+            <i class="bead"></i>
+            <label><input type="radio" name="appearance" value="system"><span>Match Mac</span></label>
+            <label><input type="radio" name="appearance" value="light"><span>Light</span></label>
+            <label><input type="radio" name="appearance" value="dark"><span>Dark</span></label>
+          </div></div>
+      </div>
+      <div class="group">
+        <div class="row"><span>Save to<small id="folderPath"></small></span><button type="button" class="pill" id="changeToo">Change</button></div>
+        <label class="row"><span>Ask where to save every time</span><input type="checkbox" class="switch" id="askEachTime"></label>
+        <label class="row"><span>Notify me when everything is finished</span><input type="checkbox" class="switch" id="notify"></label>
+      </div>
+      <div class="group">
+        <label class="row"><span>Update automatically<small>Checks once a day, and waits for running jobs to finish</small></span>
+          <input type="checkbox" class="switch" id="autoUpdate"></label>
+        <div class="row"><span><span id="updateText" role="status"></span><small id="versions"></small></span>
+          <button type="button" class="pill" id="updateButton">Check now</button></div>
+      </div>
+      <div class="group">
+        <label class="row"><span>Use my login from<small>For sites that need you signed in. Origo reads that browser's cookies.</small></span>
+          <span class="select"><select id="browser">
+            <option value="">No browser</option><option value="safari">Safari</option><option value="chrome">Chrome</option>
+            <option value="firefox">Firefox</option><option value="edge">Edge</option><option value="brave">Brave</option>
+          </select></span></label>
+      </div>
+      <p class="hint">Only download what you own, have permission to use, or is public domain or Creative Commons.</p>
+    </div>
+  </section>
+</main>
+<div class="drop" aria-hidden="true"><b>Drop to add</b></div>
+<div class="toast" id="toast" role="status" hidden><span id="toastText"></span><button type="button" id="undo">Undo</button></div>
+<p class="sr" id="status" role="status"></p>
+<script src="app.js"></script>
+</body>
+</html>

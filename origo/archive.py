@@ -1,0 +1,102 @@
+"""Zip files that open correctly on any computer.
+
+macOS's own zips add hidden __MACOSX files, and don't mark names as Unicode, so accents and Chinese or Japanese
+names can turn into gibberish on Windows. These leave the junk out, mark every name, and are read back and checked.
+"""
+import os
+import re
+import stat
+import unicodedata
+import zipfile
+import zlib
+from pathlib import Path
+
+from . import tools
+from .media import MediaError
+
+JUNK = re.compile(r"\.DS_Store|\._.*|__MACOSX|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.origo-\d+-.*")
+CHUNK = 1 << 20
+
+
+def list_files(sources):
+    """Every file and folder to pack, as [(path, name in the zip)]."""
+    found, used = [], set()
+    for src in sources:
+        if not os.path.lexists(src):
+            raise MediaError(f"{src.name} has been moved or deleted.")
+        top, n = _name(src.name), 1
+        while top.lower() in used:  # two files with one name, from different folders
+            n += 1
+            top = _name(f"{src.stem} ({n}){src.suffix}")
+        used.add(top.lower())
+        found.append((src, top))
+        if src.is_dir() and not src.is_symlink():
+            def fail(e):
+                raise MediaError(f"Origo can't open {Path(e.filename).name}, so nothing was zipped.")
+            for folder, dirs, files in os.walk(src, onerror=fail):
+                tools.check()
+                dirs[:] = sorted(d for d in dirs if not JUNK.fullmatch(d))
+                for name in [*dirs, *sorted(f for f in files if not JUNK.fullmatch(f))]:
+                    path = Path(folder) / name
+                    found.append((path, f"{top}/{_name(str(path.relative_to(src)))}"))
+    return found
+
+
+def _name(text):
+    """macOS may store é as two characters. Windows expects one."""
+    return unicodedata.normalize("NFC", text)
+
+
+def _shrinks(path, size):
+    """Try a few pieces, so video and MP3s aren't slowly compressed for nothing."""
+    if size < 4096:
+        return True
+    raw = packed = 0
+    with open(path, "rb") as f:
+        for start in {0, size // 2, max(0, size - CHUNK // 4)}:
+            f.seek(start)
+            piece = f.read(CHUNK // 4)
+            raw, packed = raw + len(piece), packed + len(zlib.compress(piece, 6))
+    return packed < raw * 0.99
+
+
+def make(sources, dst, on_progress=lambda p: None):
+    """Write and check the zip. Returns (number of files, their total size)."""
+    found = list_files(sources)
+    sizes = {p: p.stat().st_size for p, _ in found if p.is_file() and not p.is_symlink()}
+    total, done = sum(sizes.values()), 0
+
+    def moved(n):
+        nonlocal done
+        tools.check()
+        done += n
+        on_progress(min(99.0, 50 * done / total) if total else 0)  # half for writing, half for checking
+
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for path, name in found:
+            try:
+                info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
+                if path.is_symlink():  # kept as a link, as Mac apps need
+                    info = zipfile.ZipInfo(name, info.date_time)
+                    info.create_system, info.external_attr = 3, (stat.S_IFLNK | 0o755) << 16
+                    z.writestr(info, _name(os.readlink(path)))
+                elif info.is_dir():
+                    z.writestr(info, b"")
+                elif path in sizes:  # not a socket or a device
+                    info.compress_type = zipfile.ZIP_DEFLATED if _shrinks(path, sizes[path]) else zipfile.ZIP_STORED
+                    info.compress_level = 9
+                    with open(path, "rb") as src, z.open(info, "w") as out:
+                        while piece := src.read(CHUNK):
+                            out.write(piece)
+                            moved(len(piece))
+            except PermissionError:
+                raise MediaError(f"Origo can't open {path.name}, so nothing was zipped.")
+    try:
+        with zipfile.ZipFile(dst) as z:
+            for info in z.infolist():
+                with z.open(info) as f:  # reading to the end also checks the file's checksum
+                    while piece := f.read(CHUNK):
+                        moved(len(piece))
+    except (zipfile.BadZipFile, zlib.error):
+        raise MediaError("The zip didn't read back correctly, so it was deleted. Try again.")
+    return len(sizes), total

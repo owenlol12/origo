@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Origo: save links, or convert files you already have, in the exact format you need.
+
+This is the Mac app's window. The page in ui/ is built into it and calls the methods of Api directly,
+so there is no server and no open port.
+"""
+import base64
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import socket
+import threading
+from pathlib import Path
+
+import webview
+from webview.dom import DOMEventHandler
+
+from origo import jobs, mac, update
+from origo.fetch import BROWSERS
+from origo.formats import FORMATS, clean, public
+
+UI = Path(__file__).resolve().parent / "ui"
+SETTINGS_FILE = Path(os.environ.get(
+    "ORIGO_SETTINGS", Path.home() / "Library" / "Application Support" / "Origo" / "settings.json"))
+DEFAULT_OUT = Path.home() / "Downloads"
+SWITCHES = ("askEachTime", "notify", "autoUpdate")
+TOOLS = ("yt-dlp", "gallery-dl", "ffmpeg", "cwebp")
+MAX_LINKS = 200
+SAVING = threading.Lock()
+
+
+# ---------- settings ----------
+
+def load_settings():
+    s = {"outDir": str(DEFAULT_OUT), "askEachTime": False, "browser": "", "choices": {}, "appearance": "system",
+         "notify": True, "autoUpdate": True, "updateChecked": 0}
+    try:
+        s.update(json.loads(SETTINGS_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(change):
+    with SAVING:  # the page and the updater can both save at once
+        return _save_settings(change)
+
+
+def _save_settings(change):
+    s = load_settings()
+    if "outDir" in change:
+        s["outDir"] = check_folder(change["outDir"])
+    for key in SWITCHES:
+        if key in change:
+            s[key] = bool(change[key])
+    if change.get("appearance") in ("system", "light", "dark"):
+        s["appearance"] = change["appearance"]
+    if "updateChecked" in change:
+        s["updateChecked"] = change["updateChecked"]
+    if "browser" in change:
+        s["browser"] = change["browser"] if change["browser"] in BROWSERS else ""
+    if isinstance(change.get("choices"), dict):
+        s["choices"] = change["choices"]
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    part = SETTINGS_FILE.with_suffix(".part")
+    part.write_text(json.dumps(s, indent=2))
+    os.replace(part, SETTINGS_FILE)
+    return s
+
+
+def check_folder(path):
+    """Return a usable absolute folder path, or raise ValueError with a friendly message."""
+    if not path:
+        raise ValueError("Choose a folder first.")
+    p = Path(os.path.expanduser(path)).resolve()
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise ValueError("Can't create that folder.")
+    if not os.access(p, os.W_OK):
+        raise ValueError("Origo can't write to that folder.")
+    return str(p)
+
+
+# ---------- starting jobs ----------
+
+def parse_links(text):
+    """Split pasted text into links, in order, without repeats. Returns (links, rejected)."""
+    words = list(dict.fromkeys((text or "").split()))
+    good = [w for w in words if re.match(r"https?://[^/\s]+", w)]
+    return good, [w for w in words if w not in good]
+
+
+def start_downloads(data):
+    links, bad = parse_links(data.get("links"))
+    if bad:
+        raise ValueError(f"This doesn't look like a link: {bad[0][:80]}")
+    if not links:
+        raise ValueError("Paste at least one link that starts with http.")
+    if len(links) > MAX_LINKS:
+        raise ValueError(f"That's {len(links)} links. Paste up to {MAX_LINKS} at a time.")
+    fmt_id, out_dir, opts = what_to_make(data)
+    browser = login()
+    return [jobs.submit(u, fmt_id, out_dir, opts, bool(data.get("everything")), browser) for u in links]
+
+
+def login():
+    browser = load_settings()["browser"]
+    return browser if browser in BROWSERS else None
+
+
+def start_conversions(data):
+    paths = data.get("files")
+    if not paths:
+        raise ValueError("Choose at least one file.")
+    fmt_id, out_dir, opts = what_to_make(data)
+    if FORMATS[fmt_id].get("links_only"):
+        raise ValueError("Choose a format.")
+    opts["trash"] = bool(data.get("trash"))
+    sources = [Path(p) for p in dict.fromkeys(paths)]
+    if opts.get("group") == "one" and len(sources) > 1:
+        return [jobs.submit(sources, fmt_id, out_dir, opts)]
+    return [jobs.submit(p, fmt_id, out_dir, opts) for p in sources]
+
+
+def what_to_make(data):
+    missing = [t for t in TOOLS if not shutil.which(t)]
+    if missing:
+        raise ValueError(f"Origo needs {' and '.join(missing)}. In Terminal, run: brew reinstall origo")
+    fmt_id = data.get("format")
+    if fmt_id not in FORMATS:
+        raise ValueError("Choose a format.")
+    if FORMATS[fmt_id].get("files_only") and "links" in data:
+        raise ValueError("Choose a format.")
+    return fmt_id, check_folder(data.get("outDir") or load_settings()["outDir"]), clean(fmt_id, data)
+
+
+def as_files(paths):
+    """What the page shows for chosen or dropped files and folders."""
+    return [{"path": p, "name": Path(p).name, "kind": jobs.kind_of(Path(p))} for p in map(os.path.normpath, paths or ())
+            if os.path.exists(p)]
+
+
+# ---------- the window ----------
+
+class Api:
+    """Everything the page can ask for. A ValueError reaches the page as a message to show."""
+    def __init__(self):
+        self._window = None
+        self._waiting = []  # files opened with Origo before the page was ready
+
+    def begin(self):
+        files, self._waiting = as_files(self._waiting), None
+        return {"formats": public(), "settings": load_settings(), "files": files, "home": str(Path.home())}
+
+    def jobs(self):
+        return list(jobs.public_jobs().items())  # a list, because the page doesn't get a dict's order
+
+    def cover(self, job_id):
+        path = jobs.cover_path(job_id)
+        return "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode() if path else ""
+
+    def download(self, data):
+        return start_downloads(data)
+
+    def convert(self, data):
+        return start_conversions(data)
+
+    def cancel(self, job_id):
+        jobs.cancel(job_id)
+
+    def retry(self, job_id):
+        jobs.retry(job_id, login())
+
+    def accept(self, job_id, offer):
+        jobs.accept(job_id, offer, login())
+
+    def clear(self, ids):
+        jobs.clear(ids)
+
+    def save(self, change):
+        s = save_settings(change)
+        if "appearance" in change:
+            mac.set_appearance(s["appearance"])
+        return s
+
+    def update_state(self):
+        return {k: v for k, v in update.state.items() if k != "checked"}
+
+    def check_updates(self, install):
+        threading.Thread(target=update.check, args=(bool(install),), daemon=True).start()
+
+    def restart(self):
+        mac.reopen_after_quit(os.getpid())
+
+    def pick_folder(self):
+        start = load_settings()["outDir"]
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.FOLDER, directory=start if Path(start).is_dir() else str(Path.home()))
+        return chosen[0] if chosen else None
+
+    def pick_files(self):
+        return as_files(mac.choose_files())
+
+    def reveal(self, job_id, index):
+        path = jobs.file_path(job_id, index)
+        if not path:
+            raise ValueError("That file has been moved or deleted.")
+        mac.show_in_finder(path)
+
+    def open_folder(self):
+        mac.open_folder(check_folder(load_settings()["outDir"]))
+
+
+def page():
+    """The whole interface as one document, so nothing has to be served."""
+    html = (UI / "index.html").read_text()
+    html = html.replace('<link rel="stylesheet" href="style.css">', f"<style>{(UI / 'style.css').read_text()}</style>")
+    return html.replace('<script src="app.js"></script>', f"<script>{(UI / 'app.js').read_text()}</script>")
+
+
+class App:
+    """Ties the window, the queue and the updater together."""
+    def __init__(self):
+        self.api = Api()
+        self.window = self.api._window = webview.create_window(
+            "Origo", html=page(), js_api=self.api, width=1080, height=800, min_size=(860, 600), transparent=True,
+            hidden=True)  # mac.dress shows it once it looks right
+        self.window.events.closing += self.closing
+        self.window.events.loaded += self.loaded
+        self.counted = set()  # finished jobs the user has already been told about
+
+    def loaded(self):
+        mac.on_main(mac.dress, self.window, self.command)
+        self.window.dom.document.events.drop += DOMEventHandler(self.dropped, prevent_default=True)
+
+    def command(self, name):
+        """A toolbar button or menu item. Most belong to the page, which knows what's on screen."""
+        if name == "open_folder":
+            mac.open_folder(load_settings()["outDir"])
+        else:
+            # Called on the main thread, and evaluate_js waits for an answer from it.
+            threading.Thread(target=self.window.evaluate_js, args=(f"command({json.dumps(name)})",), daemon=True).start()
+
+    def dropped(self, event):
+        paths = [f.get("pywebviewFullPath") for f in event["dataTransfer"].get("files", [])]
+        self.add(p for p in paths if p)
+
+    def opened(self, paths):
+        if self.api._waiting is not None:
+            self.api._waiting += paths
+        else:
+            threading.Thread(target=self.add, args=(paths,), daemon=True).start()
+
+    def add(self, paths):
+        self.window.evaluate_js(f"addFiles({json.dumps(as_files(paths))})")
+
+    def jobs_changed(self):
+        left = jobs.active()
+        mac.badge(left)
+        if left:
+            return
+        new = {i: j for i, j in jobs.public_jobs().items() if i not in self.counted and j["status"] != "cancelled"}
+        self.counted |= set(new)
+        if new and load_settings()["notify"]:
+            saved, failed = (sum(j["status"] == s for j in new.values()) for s in ("done", "error"))
+            if len(new) == 1:
+                job = next(iter(new.values()))
+                mac.notify("Saved" if saved else "Couldn't save", job["files"][0]["name"] if job["files"] else job["title"] or job["url"])
+            else:
+                mac.notify("Origo is finished", f"{saved} saved" + (f", {failed} failed" if failed else ""))
+
+    def closing(self):
+        """Runs before the window closes or the app quits. Returning False keeps Origo open."""
+        n = jobs.active()
+        if n and not mac.ask_to_stop(n):
+            return False
+        jobs.shut_down()
+
+    def run(self):
+        settings = load_settings()
+        jobs.open_history(SETTINGS_FILE.parent)
+        self.counted = set(jobs.JOBS)
+        jobs.changed = self.jobs_changed
+        mac.accept_files(self.opened)
+        mac.set_appearance(settings["appearance"])
+        threading.Thread(target=update.keep_current, daemon=True,
+                         args=(load_settings, lambda t: save_settings({"updateChecked": t}))).start()
+        webview.start()
+
+
+def stop_when_told():
+    """Quit cleanly on SIGTERM. While the window runs, Python never gets to its own signal handlers, so a thread waits."""
+    told, tell = socket.socketpair()
+    tell.setblocking(False)
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    signal.set_wakeup_fd(tell.fileno(), warn_on_full_buffer=False)
+
+    def wait():
+        while told.recv(1) != bytes([signal.SIGTERM]):
+            pass
+        jobs.shut_down()
+        os._exit(0)
+    stop_when_told.sockets = told, tell  # kept open
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def main():
+    # Apps opened from Finder don't get the Terminal's PATH, so add Homebrew's folders.
+    os.environ["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+    logging.getLogger("pywebview").setLevel(logging.CRITICAL)  # errors meant for the page would also be logged
+    stop_when_told()
+    try:
+        App().run()
+    finally:
+        jobs.shut_down()
+
+
+if __name__ == "__main__":
+    main()

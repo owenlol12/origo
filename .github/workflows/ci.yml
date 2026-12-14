@@ -1,0 +1,22 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install python@3.15 ffmpeg yt-dlp gallery-dl webp
+      - run: |
+          python3.15 -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+      - run: .venv/bin/python -m unittest discover tests
+      - name: Build the app
+        run: |
+          .venv/bin/pyinstaller --noconfirm packaging/Origo.spec
+          codesign --verify --deep --strict dist/Origo.app

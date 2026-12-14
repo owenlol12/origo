@@ -1,0 +1,94 @@
+# Origo
+
+A Mac app that saves links, or converts files you already have, in the exact format you need.
+Every file says what it really is: codec, resolution, frame rate, bit depth, and the source it came from.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dark.png">
+  <img src="docs/light.png" alt="Origo's window: links and format choices on the left, saved files on the right" width="810">
+</picture>
+
+## Install
+
+You need an Apple silicon Mac and [Homebrew](https://brew.sh). Origo is built and tested on macOS 27. It should run on macOS 14 and later, without Liquid Glass buttons before macOS 26.
+
+```bash
+brew tap owenlol12/origo https://github.com/owenlol12/origo
+brew install origo
+origo
+```
+
+To keep it in your Applications folder too:
+
+```bash
+ln -sfn "$(brew --prefix)/opt/origo/Origo.app" /Applications/Origo.app
+```
+
+Homebrew builds the app on your Mac, which takes about a minute.
+
+## What it does
+
+**Links.** Paste one or more, anywhere in the window. Origo works with the sites that
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) support.
+
+**Files.** Drop files on the window or the Dock icon, or choose them.
+
+| Type | Formats | Good to know |
+|---|---|---|
+| Video | MP4 (H.265, H.264, AV1), MOV (ProRes 422), WebM, GIF | Choose a resolution. Smaller videos are never enlarged. HDR is kept, except in H.264 and GIF. |
+| Audio | WAV, AIFF, FLAC, M4A, Opus, MP3 | Choose the bit depth and sample rate for lossless formats. |
+| Image | PNG, JPG, WebP, HEIC, TIFF, PDF, or the original from a link | Opens iPhone photos, most camera raws, Photoshop files, SVG and PDF pages. Several images can go in one PDF. |
+| Document | PDF, DOCX, RTF, TXT | From Word, OpenDocument, RTF, web pages and plain text. Files only. |
+| Zip | ZIP | Files and folders. |
+
+- If a file already is what you asked for, it's kept as it is and not copied.
+- Text files in old Chinese, Japanese and Western encodings are recognised, and saved as UTF-8.
+- Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
+- Origo never overwrites a file. It adds (2), (3) and so on.
+- When a video has surround sound, or a link holds a whole playlist, Origo tells you and offers it.
+
+### What it can't do
+
+- A lossless format doesn't improve a lossy source. A WAV from YouTube is a clean copy of a stream that is usually about 130-160 kbps.
+- Video, MP3 and JPG files are already compressed, so a zip barely makes them smaller.
+- Documents keep their text and styles, but not their pictures. Origo says so when that happens.
+- It can't open Pages, Keynote, Numbers, PowerPoint or Excel files, except to zip them.
+
+## Updates
+
+Once a day, while it's open, Origo updates itself and its downloaders through Homebrew, after any running jobs finish.
+You can turn that off in Settings and press **Check now** when you want to.
+
+## Privacy
+
+Origo has no accounts, no tracking and no server. It only contacts the sites you paste, and Homebrew for updates.
+If you choose **Use my login from**, the downloaders read that browser's cookies to sign in to the site in your link. It's off by default.
+
+Settings and the list of saved files are in `~/Library/Application Support/Origo`.
+
+## Use it fairly
+
+Only download what you own, have permission to use, or is public domain or Creative Commons.
+Anything else may break a site's terms or copyright law.
+[Where to get lossless music and samples](docs/lossless-sources.md) lists legal places to look.
+
+## Uninstall
+
+```bash
+brew uninstall origo
+brew untap owenlol12/origo
+rm -f /Applications/Origo.app
+rm -rf ~/Library/Application\ Support/Origo
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [ROADMAP.md](ROADMAP.md) for ideas.
+
+## Credits
+
+Origo is a small layer over [yt-dlp](https://github.com/yt-dlp/yt-dlp), [gallery-dl](https://github.com/mikf/gallery-dl),
+[FFmpeg](https://ffmpeg.org), [libwebp](https://developers.google.com/speed/webp), [pywebview](https://pywebview.flowrl.com)
+and [PyObjC](https://pyobjc.readthedocs.io). It runs the first four as separate programs, installed by Homebrew under their own licences.
+
+[MIT licence](LICENSE)
