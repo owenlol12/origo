@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,7 @@ LOCK = threading.Lock()
 COVERS = tempfile.TemporaryDirectory(prefix=f"origo-covers-{os.getpid()}-")  # small artwork for the page
 ENDED = ("done", "error", "cancelled")
 HISTORY_LIMIT = 200
+PARTS_KEPT_FOR = 7 * 24 * 3600  # a stopped download can be continued for a week
 READY = threading.Event()  # cleared while the downloaders are being updated, so no job starts halfway through
 READY.set()
 _history = None  # where finished jobs are kept between launches. Unset in tests.
@@ -56,13 +58,29 @@ def save_as(src, folder, name, ext):
 
 
 @contextlib.contextmanager
-def workspace(out_dir):
-    """A hidden working folder beside the output, so the final move is instant and nothing half-done shows."""
-    path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=out_dir))
+def workspace(out_dir, keep=None):
+    """A hidden working folder beside the output, so the final move is instant and nothing half-done shows.
+
+    keep names a download that can continue. If it stops or fails, its folder stays, so Try again carries on from
+    there. It goes once the file is saved, when the job is cleared from the list, or after a week.
+    """
+    if keep:
+        path = Path(out_dir) / f".origo-part-{keep}"
+        path.mkdir(exist_ok=True)
+    else:
+        path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=out_dir))
+    saved = False
     try:
         yield path
+        saved = True
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        if saved or not keep or not any(path.iterdir()):  # nothing to continue from
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _remove_parts(out_dir, work):
+    for folder in Path(out_dir).glob(f".origo-part-{work}-*"):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def size(n):
@@ -82,9 +100,14 @@ def clear_leftovers(out_dir):
         if out_dir in _cleared:
             return
         _cleared.add(out_dir)
+        works = {j["request"].get("work") for j in JOBS.values()}
     for folder in [*Path(out_dir).glob(".origo-*"), *Path(tempfile.gettempdir()).glob("origo-covers-*")]:
+        if not folder.is_dir() or folder.is_symlink():
+            continue
         pid = re.match(r"\.?origo-(?:covers-)?(\d+)-", folder.name)
-        if pid and folder.is_dir() and not folder.is_symlink() and not _alive(int(pid[1])):
+        part = re.match(r"\.origo-part-(\w+)-\d+$", folder.name)
+        if pid and not _alive(int(pid[1])) or part and (
+                part[1] not in works or time.time() - folder.stat().st_mtime > PARTS_KEPT_FOR):
             shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -119,8 +142,11 @@ WRONG_KIND = {"folder": "That's a folder. Pick Zip, or add the files inside it."
 
 # ---------- the queue ----------
 
-def submit(source, fmt_id, out_dir, opts, everything=False, browser=None):
-    """Queue a link, a local file given as a Path, or a list of Paths to put together in one file."""
+def submit(source, fmt_id, out_dir, opts, everything=False, browser=None, work=None):
+    """Queue a link, a local file given as a Path, or a list of Paths to put together in one file.
+
+    work names the download's kept parts. Try again passes the old one, so the download continues.
+    """
     job_id = uuid.uuid4().hex[:8]
     local = not isinstance(source, str)
     title = "" if not local else source.name if isinstance(source, Path) else f"{len(source)} items"
@@ -130,7 +156,7 @@ def submit(source, fmt_id, out_dir, opts, everything=False, browser=None):
             "status": "queued", "progress": 0, "speed": "", "left": 0, "cover": 0,
             "files": [], "error": "", "note": "", "offers": [],
             "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local,
-                        "format": fmt_id, "dir": out_dir, "opts": opts, "everything": everything}}
+                        "format": fmt_id, "dir": out_dir, "opts": opts, "everything": everything, "work": work or job_id}}
     changed()
     POOL.submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
     return job_id
@@ -143,8 +169,8 @@ def retry(job_id, browser=None):
         if not job or job["status"] not in ("error", "cancelled"):
             return None
         r = job["request"]
-    remove([job_id])
-    return submit(_source(r), r["format"], r["dir"], r["opts"], r["everything"], browser)
+    remove([job_id], parts=False)
+    return submit(_source(r), r["format"], r["dir"], r["opts"], r["everything"], browser, r.get("work"))
 
 
 def _source(request):
@@ -178,12 +204,18 @@ def clear(ids):
     remove(ended)
 
 
-def remove(ids):
+def remove(ids, parts=True):
+    """Forget jobs. Unless they're being tried again, any download they left unfinished goes too."""
+    gone = []
     with LOCK:
         for i in ids:
             if i not in THREADS:  # a job that was just cancelled may still be winding down
-                JOBS.pop(i, None)
+                gone.append(JOBS.pop(i, None))
                 (_covers / f"{i}.jpg").unlink(missing_ok=True)
+    for job in filter(None, gone):
+        r = job["request"]
+        if parts and not r["local"] and r.get("work"):
+            _remove_parts(r["dir"], r["work"])
     save_history()
 
 
@@ -225,6 +257,8 @@ def cancel(job_id):
         job = JOBS.get(job_id)
         if not job or job["status"] in ENDED:
             return
+        if job["status"] == "downloading":
+            job["note"] = "Try again to continue where it stopped."
         job["status"] = "cancelled"
         if job_id in THREADS:  # still under the lock, so the thread can't have moved on to another job
             tools.stop(THREADS[job_id])
@@ -355,12 +389,14 @@ def pause_if_idle():
 def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
     update(job_id, status="downloading")
     items = fetch.list_items(url, everything, browser)
+    with LOCK:
+        work = JOBS[job_id]["request"]["work"]
     failed = []
     for i, item in enumerate(items):
         if len(items) > 1:
             update(job_id, note=f"{i + 1} of {len(items)}")
         try:
-            with workspace(out_dir) as tmp:
+            with workspace(out_dir, keep=f"{work}-{i}") as tmp:
                 extra = run_stream(job_id, item, fmt_id, out_dir, tmp, opts, browser)
         except media.MediaError as e:
             if len(items) == 1:

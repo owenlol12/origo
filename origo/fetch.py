@@ -20,6 +20,7 @@ IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "tif"
 APPLE_EXTS = ("heic", "heif", "svg", "psd", "jp2", "jxl", "ico", "icns", "tga", "exr",
               "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw")
 GALLERY_LIMIT = 50
+PIECES = 4  # pieces of a split stream to download at once. See docs/speed.md.
 LOGIN_RE = re.compile(r"log ?in|sign in|cookies|authenticat|authoriz|private|AuthRequired", re.I)
 OFFLINE_RE = re.compile(r"Failed to resolve|nodename nor servname|NameResolutionError|Network is unreachable", re.I)
 
@@ -73,6 +74,7 @@ def stream(url, fmt_id, tmp, opts, browser=None, on_title=lambda t: None, on_pro
     """Download the source streams for a video or audio format. Returns (file, info)."""
     cmd = _ytdlp(
         "-f", selector(fmt_id, opts.get("surround")), *order(fmt_id, opts.get("resolution")), "--merge-output-format", "mp4/mkv",
+        "--concurrent-fragments", str(PIECES),
         "--no-playlist", "--playlist-items", "1", "--no-write-playlist-metafiles", "--match-filters", "!is_live",
         "--write-info-json", "-o", str(tmp / "media.%(ext)s"), "-o", "infojson:" + str(tmp / "media"),
         "--write-thumbnail", "-o", "thumbnail:" + str(tmp / "cover.%(ext)s"),

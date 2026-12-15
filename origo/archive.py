@@ -14,7 +14,7 @@ from pathlib import Path
 from . import tools
 from .media import MediaError
 
-JUNK = re.compile(r"\.DS_Store|\._.*|__MACOSX|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.origo-\d+-.*")
+JUNK = re.compile(r"\.DS_Store|\._.*|__MACOSX|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.origo-.+")
 CHUNK = 1 << 20
 
 

@@ -5,6 +5,7 @@ Run:  python3 -m unittest discover tests
 import functools
 import http.server
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,27 @@ def ff(*args):
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
+    """A local web server that, like real ones, can send the rest of a file from a given byte."""
+    ranges = []
+
     def log_message(self, *a):
         pass
+
+    def send_head(self):
+        start = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
+        path = Path(self.translate_path(self.path))
+        if not start or not path.is_file():
+            return super().send_head()
+        start, size = int(start[1]), path.stat().st_size
+        Quiet.ranges.append((path.name, start))
+        f = open(path, "rb")  # noqa: SIM115 - the server closes it
+        f.seek(start)
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(str(path)))
+        self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+        self.send_header("Content-Length", str(size - start))
+        self.end_headers()
+        return f
 
 
 def tearDownModule():
@@ -67,7 +87,8 @@ class Offline(unittest.TestCase):
         for _ in range(600):
             job = jobs.public_jobs()[jid]
             if job["status"] in ("done", "error"):
-                self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".origo-")], [])
+                left = [p.name for p in self.out.iterdir() if p.name.startswith(".origo-")]
+                self.assertEqual([n for n in left if job["status"] == "done" or not n.startswith(".origo-part-")], [])
                 return job
             time.sleep(0.1)
         self.fail("timed out")
@@ -196,7 +217,7 @@ class Offline(unittest.TestCase):
         a, b = self.saved("clip.mp4", "wav"), self.saved("clip.mp4", "wav")
         self.assertEqual((a.name, b.name), ("clip.wav", "clip (2).wav"))
 
-    def test_cancel_stops_at_once_and_leaves_nothing(self):
+    def test_cancel_stops_at_once_and_keeps_only_what_can_continue(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
         jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})
         while not (jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"]):
@@ -204,11 +225,13 @@ class Offline(unittest.TestCase):
         waiting = [jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {}) for _ in range(4)]
         for j in [jid, *waiting]:
             jobs.cancel(j)
-        end = time.time() + 5
-        while any(self.out.iterdir()) and time.time() < end:
-            time.sleep(0.05)
-        self.assertEqual(list(self.out.iterdir()), [])
+        self.wait_until(lambda: not jobs.THREADS)
         self.assertEqual({jobs.public_jobs()[j]["status"] for j in [jid, *waiting]}, {"cancelled"})
+        left = [p.name for p in self.out.iterdir()]
+        self.assertTrue(all(n.startswith(".origo-part-") for n in left), left)  # hidden, for Try again
+        self.assertIn(f".origo-part-{jid}-0", left)
+        jobs.clear([jid, *waiting])
+        self.assertEqual(list(self.out.iterdir()), [])
         self.saved("clip.mp4", "wav")  # the queue still works afterwards
 
     def test_stop_reaches_a_command_that_started_another(self):
@@ -395,10 +418,39 @@ class Offline(unittest.TestCase):
         gone = subprocess.Popen(["true"])
         gone.wait()
         dead, alive, other = (self.out / n for n in (f".origo-{gone.pid}-abc", f".origo-{jobs.os.getpid()}-abc", ".origo-notes"))
-        for d in (dead, alive, other):
+        mine, orphan, old = (self.out / f".origo-part-{n}-0" for n in ("mine", "nobody", "old"))
+        for d in (dead, alive, other, mine, orphan, old):
             d.mkdir()
-        jobs.clear_leftovers(self.out)
-        self.assertEqual([d.exists() for d in (dead, alive, other)], [False, True, True])
+        week = time.time() - jobs.PARTS_KEPT_FOR - 60
+        jobs.os.utime(old, (week, week))
+        known = {"request": {"work": "mine"}}, {"request": {"work": "old"}}
+        with unittest.mock.patch.object(jobs, "JOBS", dict(enumerate(known))):
+            jobs.clear_leftovers(self.out)
+        self.assertEqual([d.exists() for d in (dead, alive, other, mine, orphan, old)], [False, True, True, True, False, False])
+
+    def test_a_stopped_download_continues_where_it_stopped(self):
+        whole = (self.web / "clip.mp4").read_bytes()
+        part = self.out / ".origo-part-again-0"
+        with self.assertRaises(tools.Stopped), jobs.workspace(self.out, keep="again-0") as tmp:
+            (tmp / "media.mp4.part").write_bytes(whole[:len(whole) // 2])
+            raise tools.Stopped
+        self.assertTrue(part.is_dir())  # kept, so Try again can carry on
+        Quiet.ranges.clear()
+        jid = jobs.submit(self.base + "clip.mp4", "mp4-h264", str(self.out), clean("mp4-h264", {}), work="again")
+        self.wait_until(lambda: jobs.public_jobs()[jid]["status"] in ("done", "error"))
+        job = jobs.public_jobs()[jid]
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertIn(("clip.mp4", len(whole) // 2), Quiet.ranges)  # asked only for the second half
+        self.assertFalse(part.exists())
+        self.assertAlmostEqual(media.duration(media.probe(self.out / job["files"][0]["name"])), 2, delta=0.1)
+
+    def test_clearing_a_stopped_download_deletes_its_parts(self):
+        part = self.out / ".origo-part-gone-0"
+        part.mkdir()
+        request = {"local": False, "dir": str(self.out), "work": "gone"}
+        with unittest.mock.patch.object(jobs, "JOBS", {"x": {"status": "cancelled", "request": request}}):
+            jobs.clear(["x"])
+        self.assertFalse(part.exists())
 
     def test_the_page_is_self_contained(self):
         html = app.page()

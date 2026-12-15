@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Stopped and failed downloads continue where they stopped when you press Try again.
+
+### Changed
+
+- Videos that sites send in many small pieces download four pieces at a time, which is faster on fast connections.
+
 ## [1.0.0] - 2026-12-14
 
 The first public version.
