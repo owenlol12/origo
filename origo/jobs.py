@@ -30,7 +30,8 @@ _history = None  # where finished jobs are kept between launches. Unset in tests
 _covers = Path(COVERS.name)
 _cleared = set()  # folders already checked for leftovers
 changed = lambda: None  # noqa: E731 - the app sets this to hear when a job starts or ends
-POOL = ThreadPoolExecutor(max_workers=3)
+POOL = ThreadPoolExecutor(max_workers=3)  # links, videos and zips: each already uses the connection or every core
+PHOTOS = ThreadPoolExecutor(max_workers=max(3, (os.cpu_count() or 6) // 2))  # a photo uses one core, so run more at once
 ENCODER = threading.Lock()  # video encodes run one at a time; they share one hardware encoder
 
 
@@ -158,7 +159,8 @@ def submit(source, fmt_id, out_dir, opts, everything=False, browser=None, work=N
             "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local,
                         "format": fmt_id, "dir": out_dir, "opts": opts, "everything": everything, "work": work or job_id}}
     changed()
-    POOL.submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
+    photo = isinstance(source, Path) and FORMATS[fmt_id]["kind"] == "image"
+    (PHOTOS if photo else POOL).submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
     return job_id
 
 
@@ -275,7 +277,8 @@ def shut_down():
     for job_id in list(JOBS):
         cancel(job_id)
     READY.set()
-    POOL.shutdown(wait=True, cancel_futures=True)
+    for pool in (POOL, PHOTOS):
+        pool.shutdown(wait=True, cancel_futures=True)
     save_history()
     COVERS.cleanup()
 

@@ -257,12 +257,15 @@ def already(fmt_id, src, info, opts):
     return _audio_args(fmt_id, a, opts) == ["-c:a", "copy"]
 
 
-def to_png(src, dst, flatten=False):
-    """Save an image as PNG, with its colour profile kept and any rotation applied."""
+def to_png(src, dst, flatten=False, temporary=False):
+    """Save an image as PNG, with its colour profile kept and any rotation applied.
+
+    A temporary PNG is left uncompressed: it's read once and deleted, and compressing it took most of the time.
+    """
     white = ["-filter_complex", "[0:v]format=rgba,split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];"
              "[w][b]overlay=format=rgb,format=rgb24"] if flatten else []
     code, log = tools.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(src), *white,
-                           "-frames:v", "1", "-update", "1", str(dst)])
+                           *(["-compression_level", "0"] if temporary else []), "-frames:v", "1", "-update", "1", str(dst)])
     if code:
         raise MediaError("Couldn't read that image. " + (log[-1][:200] if log else ""))
 
@@ -280,7 +283,7 @@ def convert_image(fmt_id, src, dst):
     if fmt_id == "png":
         return to_png(src, dst)
     flat = dst.with_name(dst.stem + "-flat.png")
-    to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"))  # these have no transparency, so it goes onto white
+    to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"), temporary=True)  # these have no transparency, so it goes onto white
     if fmt_id == "webp":
         code, _ = tools.run(["cwebp", "-quiet", "-mt", "-q", "90", "-metadata", "icc", str(flat), "-o", str(dst)])
         if code:

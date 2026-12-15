@@ -1,35 +1,49 @@
-# Download speed
+# Speed
 
-A download can't be faster than the slowest link between the site and your Mac. Usually that's your internet connection.
-Origo gets close to it. Measured on a 10 Mbps connection (macOS `networkQuality`) in December 2026:
+Measured on an M2 Max Mac on Wi-Fi, in December 2026.
 
-| Source | Origo | Share of the connection |
-|---|---|---|
-| A file on archive.org | 9.2 Mbps | 92% |
-| A 1080p YouTube video, once the data starts | about 9.3 Mbps | 93% |
+## Downloads
 
-The rest is the cost of the internet itself: every packet carries TCP, IP and TLS headers, which use about 3-5% of it,
-and each new connection starts slowly before it reaches full speed.
+A download can't be faster than the connection. On the connection these were measured on, it was 8-10 Mbps:
+macOS's `networkQuality` gave 9.6-10 Mbps, and the Wi-Fi link to the router ran at 573 Mbps, so the limit was past
+the router.
 
-## What Origo does
+| Whole download, timed from start to finish | Result |
+|---|---|
+| YouTube 480p (32 MB), Origo | 7.8-8.1 Mbps |
+| The same with aria2c, 8 connections | 7.1-8.1 Mbps |
+| The same with aria2c, 16 connections | 6.8-7.5 Mbps |
+| Cloudflare's speed test, 1, 4 and 8 connections at once | 6.4, 9.2 and 9.6 Mbps |
+
+More connections didn't make it faster, so Origo uses yt-dlp's own downloader. For a YouTube video, about 4-6 seconds
+of each download is yt-dlp reading the page and solving YouTube's checks before any data arrives.
+
+How Origo downloads:
 
 - **One connection per file**, sent in 10 MB pieces for YouTube, which is how yt-dlp avoids YouTube's slow lane.
-  More connections to the same file measured slower (6.5 Mbps), because they compete for the same connection.
-- **Four pieces at once for split streams** (HLS and DASH), which many sites use. With one at a time, every piece waits
-  for a request to cross the internet and back. On a fast connection that waiting is most of the time: a 6-second piece
-  of 1080p video takes about 50 ms at 1 Gbps, about as long as the request itself. On a 10 Mbps connection it makes no
-  measurable difference, because the connection is already full.
+- **Four pieces at once for split streams** (HLS and DASH), which many sites use. With one at a time, each piece waits for
+  a request to cross the internet and back. That matters on fast connections, not on this one.
 - **Up to three links at the same time.** Together they still share one connection.
-- **Stopped and failed downloads continue** from where they stopped, when you press Try again.
+- **Stopped and failed downloads continue** from where they stopped when you press Try again.
 
-## What it can't change
+Not measured: a connection faster than 10 Mbps. aria2c timed faster at first, but only because it reserves the
+file's full size on disk before the data arrives. Timed on whole downloads, as above, it wasn't.
 
-- **The lookup.** For YouTube, yt-dlp takes 4-6 seconds to read the page and solve YouTube's checks before any data
-  arrives. Those are YouTube's own requests, in order.
-- **Limits set by the site.** Some sites send each download at a fixed speed, whatever your connection.
-- **Uploads.** Origo doesn't upload anything.
+Origo doesn't upload anything.
 
-## Not used
+## Converting and zipping
 
-- **aria2c**, a downloader that opens many connections to one file. It helps only when a server limits each connection,
-  and it would be another program to install and keep up to date. None of the sites above needed it.
+These use the Mac's processor and disk, not the network.
+
+| | Before | Now |
+|---|---|---|
+| One 24-megapixel PNG to JPG | 5.1 s | 2.7 s |
+| Twelve of them | 21.3 s | 6.1 s |
+| A 132 MB folder of code and audio into a zip, checked | 6.1 s | 4.0-4.6 s, 0.15% bigger |
+
+- **Photos:** most of the time went into compressing a temporary PNG that was deleted straight after. It's no longer
+  compressed. The finished files are pixel for pixel the same, with the same colour profile.
+- **Several photos** convert at once, one per two processor cores (six on an M2 Max), instead of three. Videos and zips
+  still go three at a time, because each already uses every core.
+- **Zips** use level 6, the standard for zip. Level 9 took a third longer to save 0.15%. Every zip is still read back
+  and checked. For comparison, macOS's own `ditto` took 14 s for a 303 MB folder that Origo zipped in 6.2 s.
