@@ -96,6 +96,11 @@ Only stable `major.minor.patch` versions ship through the formula.
 1. Fetch the tags and run `.venv/bin/python packaging/check_release.py` in a full checkout. Review the suggested version against the changes.
 2. Move the entries under **Unreleased** to a dated section such as `## [1.2.0] - 2027-01-31`. Update the comparison and release links.
 3. Run `.venv/bin/python packaging/check_release.py --release 1.2.0` with your chosen number. Both checks are read-only.
-4. Commit the notes as `docs(changelog): describe 1.2.0`. Wait for CI to pass on `main` and sign in with the GitHub CLI.
-5. From a clean, current `main`, run `packaging/release.sh 1.2.0` only when ready to publish. It tests, commits the app version,
-   pushes the commit and tag together, verifies the downloaded archive, updates the formula and publishes the GitHub release.
+4. On a release branch, run `packaging/release.sh prepare 1.2.0`. This runs both test suites and sets the app version.
+   Commit the notes and version as `chore(release): prepare 1.2.0`. Merge the pull request after the required checks pass.
+5. On the clean, updated `main`, verify the merge and CI results. Tag that exact commit with
+   `git tag -a v1.2.0 -m "Origo 1.2.0"` and push only the tag with `git push origin refs/tags/v1.2.0`.
+6. Create a formula branch from that commit. Run `packaging/release.sh formula 1.2.0` to verify the GitHub archive and update
+   the URL and checksum. Commit as `build(formula): point to 1.2.0` and merge through a second checked pull request.
+7. Update the tap, upgrade `owenlol12/origo/origo` and run `brew test owenlol12/origo/origo`. On the clean, updated
+   `main`, run `packaging/release.sh publish 1.2.0` to verify the formula against the archive and publish the release notes.
