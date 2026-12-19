@@ -66,7 +66,12 @@ def _shrinks(path, size):
 def make(sources, dst, on_progress=lambda p: None):
     """Write and check the zip. Returns (number of files, their total size)."""
     found = list_files(sources)
-    sizes = {p: p.stat().st_size for p, _ in found if not p.is_symlink() and p.is_file()}
+    sizes = {}
+    for path, _ in found:
+        tools.check()
+        attrs = path.lstat()
+        if stat.S_ISREG(attrs.st_mode):
+            sizes[path] = attrs.st_size
     total, done = sum(sizes.values()), 0
 
     def moved(n):
@@ -77,17 +82,24 @@ def make(sources, dst, on_progress=lambda p: None):
 
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path, name in found:
+            tools.check()
             try:
-                if path.is_symlink():  # from_file follows the link, whose target might not exist
-                    stamp = time.localtime(path.lstat().st_mtime)[:6]
+                attrs = path.lstat()
+                if stat.S_ISLNK(attrs.st_mode):  # from_file follows the link, whose target might not exist
+                    stamp = time.localtime(attrs.st_mtime)[:6]
                     info = zipfile.ZipInfo(name, stamp if 1980 <= stamp[0] <= 2107 else (1980, 1, 1, 0, 0, 0))
                     info.create_system, info.external_attr = 3, (stat.S_IFLNK | 0o755) << 16
                     z.writestr(info, _name(os.readlink(path)))
                     continue
-                info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
-                if info.is_dir():
+                if stat.S_ISDIR(attrs.st_mode):
+                    info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
                     z.writestr(info, b"")
-                elif path in sizes:  # not a socket or a device
+                elif path in sizes and stat.S_ISREG(attrs.st_mode):  # not a socket or a device
+                    stamp = time.localtime(attrs.st_mtime)[:6]
+                    stamp = min(max(stamp, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
+                    info = zipfile.ZipInfo(name, stamp)
+                    info.external_attr = (attrs.st_mode & 0xffff) << 16
+                    info.file_size = attrs.st_size
                     info.compress_type = zipfile.ZIP_DEFLATED if _shrinks(path, sizes[path]) else zipfile.ZIP_STORED
                     info.compress_level = 6  # the zip standard: level 9 took a third longer for 0.2% smaller
                     with open(path, "rb") as src, z.open(info, "w") as out:
