@@ -230,6 +230,23 @@ class Offline(unittest.TestCase):
         self.assertTrue(out.startswith("MD5="))
         self.assertEqual(out, md5(self.web / "clip.mp4"))
 
+    def test_matching_lossless_streams_are_copied_only_when_compatible(self):
+        for fmt, codec in (("flac", "flac"), ("wav", "pcm_s16le"), ("aiff", "pcm_s16be")):
+            with self.subTest(fmt):
+                track = {"codec_name": codec, "bits_per_sample": 16, "sample_fmt": "s16",
+                         "sample_rate": "48000", "channels": 2}
+                opts = {"depth": "16", "rate": 0}
+                self.assertEqual(media._audio_args(fmt, track, opts), ["-c:a", "copy"])
+                for change in ({"rate": 44100}, {"depth": "24"}):
+                    self.assertNotIn("copy", media._audio_args(fmt, track, {**opts, **change}))
+                self.assertNotIn("copy", media._audio_args(fmt, {**track, "channels": 6}, opts))
+        src = self.web / "audio.mka"
+        ff("-f", "lavfi", "-i", "sine=r=48000:d=2", "-c:a", "flac", src)
+        dst = self.saved("audio.mka", "flac", local=True, depth="16")
+        def samples(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"])
+        self.assertEqual(samples(src), samples(dst))
+
     def test_stereo_by_default_and_surround_on_request(self):
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav"))["audio"]["channels"], 2)
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav", surround=True))["audio"]["channels"], 6)
@@ -436,9 +453,13 @@ class Offline(unittest.TestCase):
                 _, (path,) = self.make(src, "txt")
                 self.assertEqual(path.read_bytes().decode(), text)
         src.write_text("already fine", encoding="utf-8")
-        job, files = self.make(src, "txt")
+        with unittest.mock.patch.object(Path, "write_text", side_effect=AssertionError("redundant copy")):
+            job, files = self.make(src, "txt")
         self.assertEqual((job["status"], files), ("done", []))
         self.assertIn("already", job["note"])
+        src.write_bytes("remove the BOM".encode("utf-8-sig"))
+        _, (cleaned,) = self.make(src, "txt")
+        self.assertEqual(cleaned.read_bytes(), b"remove the BOM")
 
     def test_documents(self):
         src = self.out / "Essay 论文.md"
@@ -457,6 +478,11 @@ class Offline(unittest.TestCase):
         self.assertEqual(media.probe(files[0])["video"]["width"], 1700)  # 8.5 inches at 200 dpi
         page = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(files[0]), "-pix_fmt", "gray", "-f", "rawvideo", "-"])
         self.assertLess(min(page), 128)  # the rendered page includes text, not just a white background
+        with unittest.mock.patch.object(media, "photo_jpeg", wraps=media.photo_jpeg) as jpeg:
+            _, pages = self.make(made["pdf"], "jpg")
+        self.assertEqual(len(pages), len(files))
+        self.assertTrue(all(call.args[0].suffix == ".jpg" for call in jpeg.call_args_list))
+        self.assertEqual(media.probe_image(pages[0])["video"]["width"], 1700)
         with zipfile.ZipFile(made["docx"], "a") as z:
             z.writestr("word/media/image1.png", "x")
         self.assertIn("pictures were left out", self.make(made["docx"], "pdf")[0]["note"])
@@ -478,6 +504,13 @@ class Offline(unittest.TestCase):
                     self.assertEqual("a" in v["pix_fmt"], start == "clear.png" and fmt != "jpg")
         _, (path,) = self.make([self.web / "photo.jpg", self.web / "clear.png"], "pdf-image")
         self.assertEqual(docs.pages(path), 2)
+
+    def test_webp_reads_png_without_rewriting_source(self):
+        original = (self.web / "clear.png").read_bytes()
+        with unittest.mock.patch.object(media, "to_png", side_effect=AssertionError("re-encoded PNG")):
+            result = self.saved("clear.png", "webp", local=True)
+        self.assertEqual((self.web / "clear.png").read_bytes(), original)
+        self.assertEqual(media.probe_image(result)["video"]["codec_name"], "webp")
 
     def test_webm_and_gif(self):
         for fmt, codec in (("webm", "vp9"), ("gif", "gif")):

@@ -550,7 +550,7 @@ def run_document(job_id, src, fmt_id, out_dir, tmp):
     out = tmp / f"out.{fmt_id}"
     note = docs.convert(src, out, fmt_id, tmp, lambda p: update(job_id, progress=p))
     tools.check()
-    if ext == fmt_id and out.read_bytes() == src.read_bytes():
+    if note is None:
         return update(job_id, note="It's already plain UTF-8 text, so there was nothing to fix.")
     specs = pdf_specs(out) if fmt_id == "pdf" else size(out.stat().st_size)
     add_file(job_id, save_as(out, out_dir, safe_name(src.stem), fmt_id), specs, "")
@@ -566,7 +566,7 @@ def run_pages(job_id, src, fmt_id, out_dir, tmp):
     for i in range(count):
         tools.check()
         update(job_id, status="converting", progress=100 * i / count, note=f"{i + 1} of {count}" if count > 1 else "")
-        page = tmp / f"page-{i}.png"
+        page = tmp / f"page-{i}.{'jpg' if fmt_id == 'jpg' else 'png'}"
         docs.page_image(pdf, i, page)
         name = src.stem + (f" - page {i + 1:0{len(str(count))}}" if count > 1 else "")
         save_image(job_id, page, name, fmt_id, out_dir, tmp, i)
@@ -660,7 +660,7 @@ def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed=None):
     ext = FORMATS[fmt_id]["ext"] or original.suffix[1:].lower()
     out = tmp / f"out-{i}.{ext}"
     encoded = fmt_id == "jpg" and media.photo_jpeg(src, out)
-    if not encoded:
+    if not encoded and not as_served:
         src = readable(src, tmp, i)
     probed = probed or media.probe_image(src)
     v = probed["video"] or {}
@@ -683,7 +683,7 @@ def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed=None):
         out, specs = src, media.describe(probed, image=True)
     else:
         if not encoded:
-            media.convert_image(fmt_id, src, out)
+            media.convert_image(fmt_id, src, out, reuse_png=v.get("reusable_png", False))
         if fmt_id == "pdf-image":
             specs = pdf_specs(out)
         else:

@@ -141,6 +141,10 @@ def _video_args(fmt_id, v, resolution):
 
 def _video_filters(fmt_id, v, resolution):
     filters = []
+    if fmt_id == "gif":
+        # Discard surplus frames before scaling and tone mapping in both palette passes.
+        rate = max(1, min(20, round(_ratio(v.get("avg_frame_rate")) or 20)))
+        filters.append(f"fps={rate}")
     if _needs_scaling(v, resolution):  # by the short side, so a tall 1080p video is 1080 wide
         filters.append(f"scale='if(gt(iw,ih),-2,{resolution})':'if(gt(iw,ih),{resolution},-2)':flags=lanczos")
     elif v["width"] % 2 or v["height"] % 2:
@@ -148,9 +152,6 @@ def _video_filters(fmt_id, v, resolution):
     if to_sdr(fmt_id, v):  # tone-mapped by macOS, so it looks the same as Apple's own conversion
         filters.append("format=p010le,hwupload,scale_vt=color_matrix=bt709:color_primaries=bt709:"
                        "color_transfer=bt709,hwdownload,format=p010le,format=yuv420p")
-    if fmt_id == "gif":
-        rate = max(1, min(20, round(_ratio(v.get("avg_frame_rate")) or 20)))
-        filters.append(f"fps={rate}")
     return filters
 
 
@@ -160,10 +161,15 @@ def _audio_args(fmt_id, a, opts):
     downmix = a["channels"] > 2 and (not opts.get("surround") or codec == "mp3")
     if codec == a["codec_name"] and codec in ("aac", "opus", "mp3") and not downmix:
         return ["-c:a", "copy"]
+    unchanged = not downmix and (not rate or int(a["sample_rate"]) == rate)
+    if unchanged and codec == a["codec_name"] == "flac" and str(bits(a)) == depth:
+        return ["-c:a", "copy"]
     wide = a["channels"] > 2 and not downmix
     if codec == "pcm":
         end = "be" if f["ext"] == "aiff" else "le"
         args = ["-c:a", {"16": "pcm_s16", "24": "pcm_s24", "32f": "pcm_f32"}[depth] + end]
+        if unchanged and args[1] == a["codec_name"]:
+            return ["-c:a", "copy"]
     else:
         args = {"aac": ["-c:a", "aac_at", "-b:a", "640k" if wide else "320k"],
                 "opus": ["-c:a", "libopus", "-b:a", "510k" if wide else "256k"],
@@ -327,6 +333,8 @@ def probe_image(path):
             if props and props.get("PixelWidth") and props.get("PixelHeight"):
                 v = {"codec_name": codec, "width": int(props["PixelWidth"]), "height": int(props["PixelHeight"]),
                      "orientation": int(props.get("Orientation", 1))}
+                if codec == "png" and v["orientation"] == 1 and props.get("Depth") == 8 and props.get("ColorModel") == "RGB":
+                    v["reusable_png"] = Quartz.CGImageSourceGetCount(src) == 1
                 return {"video": v, "audio": None, "format": {}}
     return probe(path)
 
@@ -341,10 +349,10 @@ def image_cover(path, dst):
         options = {Quartz.kCGImageSourceCreateThumbnailFromImageIfAbsent: True,
                    Quartz.kCGImageSourceCreateThumbnailWithTransform: True, Quartz.kCGImageSourceThumbnailMaxPixelSize: 320}
         image = Quartz.CGImageSourceCreateThumbnailAtIndex(src, 0, options)
-        return bool(image) and _write_jpeg(image, dst, 0.85)
+        return bool(image) and write_jpeg(image, dst, 0.85)
 
 
-def _write_jpeg(image, dst, quality):
+def write_jpeg(image, dst, quality):
     out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(dst)), "public.jpeg", 1, None)
     if not out:
         return False
@@ -382,7 +390,7 @@ def photo_jpeg(path, dst):
             Quartz.CGContextDrawImage(ctx, ((0, 0), (w, h)), image)
             image = Quartz.CGBitmapContextCreateImage(ctx)
         tools.check()
-        return bool(image) and _write_jpeg(image, dst, 1.0)
+        return bool(image) and write_jpeg(image, dst, 1.0)
 
 
 def to_png(src, dst, flatten=False, temporary=False):
@@ -407,18 +415,21 @@ def apple_image(src, dst, kind):
         raise MediaError("Couldn't read that image.")
 
 
-def convert_image(fmt_id, src, dst):
+def convert_image(fmt_id, src, dst, *, reuse_png=False):
     if fmt_id == "png":
         return to_png(src, dst)
-    flat = dst.with_name(dst.stem + "-flat.png")
-    to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"), temporary=True)  # these have no transparency, so it goes onto white
+    # cwebp reads upright 8-bit PNGs directly, including the alpha channel and ICC profile.
+    flat = src if fmt_id == "webp" and reuse_png else dst.with_name(dst.stem + "-flat.png")
+    if flat != src:
+        to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"), temporary=True)
     if fmt_id == "webp":
         code, _ = tools.run(["cwebp", "-quiet", "-mt", "-q", "90", "-metadata", "icc", str(flat), "-o", str(dst)])
         if code:
             raise MediaError("Couldn't save that as WebP. The largest a WebP can be is 16,383 pixels across.")
     else:
         apple_image(flat, dst, {"jpg": "jpeg", "pdf-image": "pdf"}.get(fmt_id, fmt_id))
-    flat.unlink()
+    if flat != src:
+        flat.unlink()
 
 
 def make_cover(src, dst):

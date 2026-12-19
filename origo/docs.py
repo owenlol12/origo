@@ -7,7 +7,7 @@ import Quartz
 from Foundation import NSURL, NSString
 
 from . import tools
-from .media import MediaError
+from .media import MediaError, write_jpeg
 
 TEXT = ("txt", "text", "md", "markdown", "csv", "tsv", "log", "json", "xml", "srt", "vtt", "lrc")
 RICH = ("docx", "doc", "odt", "rtf", "rtfd", "html", "htm", "webarchive")
@@ -17,9 +17,8 @@ OTHER_APPS = {"pages": "Pages", "key": "Keynote", "numbers": "Numbers", "ppt": "
 PAGE_DPI = 200
 
 
-def read_text(path):
+def decode_text(data):
     """Plain text in any encoding. Old Chinese, Japanese and Western files rarely say which one they use."""
-    data = path.read_bytes()
     for encoding in ("utf-8-sig", *(["utf-16"] if data[:2] in (b"\xff\xfe", b"\xfe\xff") else [])):
         try:
             return data.decode(encoding)
@@ -32,12 +31,19 @@ def read_text(path):
 
 
 def convert(src, dst, fmt_id, tmp, on_progress):
-    """Convert a document. Returns a note about anything that couldn't come along."""
+    """Return a note, or None when the original is already plain UTF-8."""
     ext, note = src.suffix[1:].lower(), ""
     if ext == "pdf":
         text, note = _pdf_text(src), "Only the text was taken from the PDF, without its layout."
     elif ext in TEXT:
-        text = read_text(src)
+        data = src.read_bytes()
+        if ext == fmt_id == "txt" and not data.startswith(b"\xef\xbb\xbf"):
+            try:
+                data.decode("utf-8")
+                return None
+            except UnicodeDecodeError:
+                pass
+        text = decode_text(data)
     else:
         text = None
         if _has_pictures(src):
@@ -140,7 +146,7 @@ def _print(src, dst, on_progress):
 
 
 def page_image(pdf, number, dst):
-    """Save one page of a PDF as a PNG, on white."""
+    """Render one page on white, encoding the bitmap directly for PNG and JPEG."""
     with objc.autorelease_pool():
         page = pdf.pageAtIndex_(number)
         size = page.boundsForBox_(Quartz.kPDFDisplayBoxCropBox).size
@@ -156,8 +162,13 @@ def page_image(pdf, number, dst):
         Quartz.CGContextFillRect(ctx, ((0, 0), (w, h)))
         Quartz.CGContextScaleCTM(ctx, scale, scale)
         page.drawWithBox_toContext_(Quartz.kPDFDisplayBoxCropBox, ctx)
+        image = Quartz.CGBitmapContextCreateImage(ctx)
+        if dst.suffix == ".jpg":
+            if not write_jpeg(image, dst, 1.0):
+                raise MediaError("Couldn't save that page.")
+            return
         out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(dst)), "public.png", 1, None)
-        Quartz.CGImageDestinationAddImage(out, Quartz.CGBitmapContextCreateImage(ctx), None)
+        Quartz.CGImageDestinationAddImage(out, image, None)
         if not Quartz.CGImageDestinationFinalize(out):
             raise MediaError("Couldn't save that page.")
 
