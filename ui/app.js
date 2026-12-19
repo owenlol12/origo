@@ -6,7 +6,7 @@ const api = () => window.pywebview.api; // the methods of Api in app.py
 
 // ---------- what to make ----------
 let formats = [];
-// Links and Files keep their own choices, and so does every format: { mode, links: { kind, video, audio, image, <format>: {...} }, files: {...} }
+// Per-mode choices. Keep format IDs separate from options because Zip is both a kind and a format.
 const memory = { mode: 'links', links: {}, files: {} };
 const mine = () => memory[memory.mode];
 let writing;
@@ -27,8 +27,10 @@ const settleAll = (jump) => document.querySelectorAll('.pick').forEach((g) => se
 const current = () => formats.find((f) => f.id === picked('format'));
 
 function showFormat(jump) {
-  const f = current(), was = (mine()[f.id] ??= {});
-  mine()[f.kind] = f.id; remember();
+  const f = current(), prefs = mine();
+  if (!prefs[f.id] || typeof prefs[f.id] !== 'object') prefs[f.id] = {}; // older versions stored zip: 'zip'
+  const was = prefs[f.id];
+  (prefs.selected ??= {})[f.kind] = f.id; remember();
   $('#detail').textContent = f.detail;
   $('#choices').innerHTML = f.choices.map((c) => {
     const on = c.options.some(([value]) => value === was[c.id]) ? was[c.id] : c.default;
@@ -46,7 +48,8 @@ function showKind(jump) {
   mine().kind = kind;
   $('#everythingName').textContent = kind === 'image' ? 'Save the whole gallery' : 'Save the whole playlist or channel';
   $('#everythingHelp').textContent = kind === 'image' ? 'Off stops at 50 images per link.' : 'Off saves one video per link.';
-  const on = list.find((f) => f.id === mine()[kind]) || list[0];
+  const chosen = mine().selected?.[kind] ?? mine()[kind];
+  const on = list.find((f) => f.id === chosen) || list[0];
   $('#formats').innerHTML = '<i class="bead"></i>' + list.map((f) => `<label>
     <input type="radio" name="format" value="${f.id}" ${f === on ? 'checked' : ''}><b>${esc(f.name)}</b><small>${esc(f.codec)}</small></label>`).join('');
   $('#formats').hidden = $('#formatLegend').hidden = list.length === 1; // a zip is a zip: nothing to pick
@@ -58,7 +61,8 @@ function showMode(jump) {
   $(`input[name=mode][value=${memory.mode}]`).checked = true;
   $('#links').hidden = files; $('#files').hidden = !files; $('#everythingRow').hidden = files; $('#trashRow').hidden = !files;
   document.querySelectorAll('.local').forEach((l) => { l.hidden = !files; });
-  $('#trash').checked = !!memory.files.trash;
+  // Older versions remembered this switch but never acted on it. Require a fresh opt-in.
+  $('#trash').checked = !!memory.files.moveToTrash;
   $('#everything').checked = !!memory.links.everything;
   $(`input[name=kind][value=${mine().kind || 'video'}]`).checked = true;
   $('#msg').textContent = '';
@@ -76,7 +80,7 @@ $('#choices').onchange = (e) => {
 };
 $('#surround').onchange = (e) => { mine()[current().id].surround = e.target.checked; remember(); };
 $('#everything').onchange = (e) => { memory.links.everything = e.target.checked; remember(); };
-$('#trash').onchange = (e) => { memory.files.trash = e.target.checked; remember(); };
+$('#trash').onchange = (e) => { memory.files.moveToTrash = e.target.checked; remember(); };
 addEventListener('resize', () => settleAll(true));
 
 // ---------- settings ----------
@@ -146,7 +150,8 @@ function addFiles(more) { // app.py calls this too, when files are dropped on th
   if (more.length && !files.length && !suits[more[0].kind].includes(picked('kind'))) { // pick a type that can work
     $(`input[name=kind][value=${suits[more[0].kind][0]}]`).checked = true; showKind();
   }
-  files.push(...more.filter((f) => !files.some((g) => g.path === f.path)));
+  const paths = new Set(files.map((f) => f.path));
+  for (const f of more) if (!paths.has(f.path)) { paths.add(f.path); files.push(f); }
   showFiles();
 }
 $('#choose').onclick = async () => {
@@ -193,7 +198,7 @@ $('#f').onsubmit = async (e) => {
     if (outDir !== null) { // null means the picker was cancelled: do nothing
       const f = current(), what = { ...mine()[f.id], format: f.id, outDir };
       if (memory.mode === 'files') {
-        await api().convert({ ...what, files: files.map((x) => x.path) });
+        await api().convert({ ...what, files: files.map((x) => x.path), trash: $('#trash').checked });
         files = []; showFiles();
       } else {
         await api().download({ ...what, links: links.value, everything: $('#everything').checked });
@@ -255,8 +260,11 @@ $('#jobs').onclick = (e) => {
 };
 
 function search() {
-  const words = $('#search').value.toLowerCase().split(/\s+/);
-  for (const { el } of shown.values()) el.hidden = !words.every((w) => el.textContent.toLowerCase().includes(w));
+  const words = $('#search').value.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const { el } of shown.values()) {
+    const text = words.length ? el.textContent.toLowerCase() : '';
+    el.hidden = !words.every((w) => text.includes(w));
+  }
 }
 $('#search').oninput = search;
 
@@ -279,18 +287,29 @@ async function clearFinished() {
 $('#undo').onclick = () => { clearTimeout(clearTimer); clearing = []; $('#toast').hidden = true; started = false; poll(); };
 
 const covers = new Map(); // job id -> { v, src }
-const shown = new Map(); // job id -> { el, html, status }
-let timer, started = false;
+const shown = new Map(); // job id -> { el, html, status, stable }
+let timer, started = false, polling = false, refresh = false;
 async function poll() {
   clearTimeout(timer);
+  if (polling) { refresh = true; return; }
+  polling = true;
   let again = true;
   try {
-    const all = (await api().jobs()).filter(([id]) => !clearing.includes(id));
-    for (const [id, { el }] of shown) if (!all.some(([i]) => i === id)) { el.remove(); shown.delete(id); covers.delete(id); }
+    const known = [...shown].filter(([, r]) => r.stable).map(([id]) => id);
+    const jobs = await api().jobs(known), removed = new Set(clearing);
+    const all = jobs.filter(([id]) => !removed.has(id)), ids = new Set(all.map(([id]) => id));
+    for (const [id, { el }] of shown) if (!ids.has(id)) { el.remove(); shown.delete(id); covers.delete(id); }
     $('#empty').hidden = all.length > 0; $('#search').hidden = all.length < 6;
     if (all.length < 6) $('#search').value = '';
+    // Bound each bridge message while avoiding a round trip per thumbnail on launch.
+    const missing = all.filter(([id, j]) => j?.cover && covers.get(id)?.v !== j.cover);
+    for (let i = 0; i < missing.length; i += 24) {
+      const batch = missing.slice(i, i + 24);
+      const images = await api().covers(batch.map(([id]) => id));
+      for (const [id, j] of batch) if (images[id]) covers.set(id, { v: j.cover, src: images[id] });
+    }
     for (const [id, j] of all) {
-      if (j.cover && covers.get(id)?.v !== j.cover) covers.set(id, { v: j.cover, src: await api().cover(id) });
+      if (!j) continue;
       let was = shown.get(id);
       if (!was) {
         was = { el: document.createElement('li'), status: j.status };
@@ -300,12 +319,14 @@ async function poll() {
       if (html !== was.html) was.el.innerHTML = was.html = html; // leave unchanged rows alone, so focus stays put
       if (started && was.status !== j.status && ended(j)) $('#status').textContent = `${j.title || 'Download'}: ${states[j.status]}`;
       was.status = j.status;
+      was.stable = (j.status === 'done' || j.status === 'error') && !j.offers.length;
     }
     search();
-    again = all.some(([, j]) => !ended(j));
+    again = all.some(([, j]) => j && !ended(j));
     started = true;
   } catch (err) { fail(err); }
-  clearTimeout(timer);
+  polling = false;
+  if (refresh) { refresh = false; return poll(); }
   if (again) timer = setTimeout(poll, document.hidden ? 3000 : 700); // slower while the window is covered
 }
 addEventListener('visibilitychange', () => { if (!document.hidden && started) poll(); });

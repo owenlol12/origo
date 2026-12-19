@@ -115,7 +115,12 @@ def selector(fmt_id, surround=False):
         return "bv*/b"
     picks = [f"ba[acodec~='{want}']{ch}"] if want else []
     audio = "/".join([*picks, f"ba{ch}", "ba"])
-    return f"{audio}/b" if f["kind"] == "audio" else f"bv*+({audio})/b/bv*"
+    fallback = f"{audio}/b" if f["kind"] == "audio" else f"bv*+({audio})/b/bv*"
+    if surround and has_surround(fmt_id):
+        # Prefer actual surround over a matching stereo codec, including in combined streams.
+        separate = "ba" if f["kind"] == "audio" else "bv+ba"
+        return f"{separate}[audio_channels>2]/b[audio_channels>2]/{fallback}"
+    return fallback
 
 
 def order(fmt_id, resolution=0):

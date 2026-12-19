@@ -2,8 +2,10 @@
 
 Run:  python3 -m unittest discover tests
 """
+import contextlib
 import functools
 import http.server
+import io
 import json
 import re
 import subprocess
@@ -14,11 +16,16 @@ import time
 import unittest
 import unittest.mock
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
+
+import Quartz
+from Foundation import NSURL
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
-from origo import docs, fetch, jobs, media, tools, update  # noqa: E402
+from origo import archive, docs, fetch, jobs, media, tools, update  # noqa: E402
 from origo.formats import FORMATS, clean, order, selector  # noqa: E402
 
 
@@ -32,6 +39,11 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def copyfile(self, source, outputfile):
+        # Cancellation deliberately closes the connection mid-transfer.
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            super().copyfile(source, outputfile)
 
     def send_head(self):
         start = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
@@ -174,6 +186,38 @@ class Offline(unittest.TestCase):
         v = media.probe(self.saved("turned.jpg", "png", local=True))["video"]
         self.assertEqual((v["width"], v["height"]), (48, 64))
 
+    def test_heic_reuses_only_upright_png(self):
+        source = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(self.web / "photo.jpg")), None)
+        for orientation, size in ((1, (64, 48)), (6, (48, 64))):
+            src = self.out / f"turned-{orientation}.heic"
+            dst = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(src)), "public.heic", 1, None)
+            Quartz.CGImageDestinationAddImageFromSource(dst, source, 0, {Quartz.kCGImagePropertyOrientation: orientation})
+            self.assertTrue(Quartz.CGImageDestinationFinalize(dst))
+            with unittest.mock.patch.object(media, "to_png", wraps=media.to_png) as encode:
+                job, (out,) = self.make(src, "png")
+            self.assertEqual(encode.call_count, int(orientation != 1))
+            self.assertIn("HEIC", job["files"][0]["source"])
+            v = media.probe(out)["video"]
+            self.assertEqual((v["width"], v["height"]), size)
+
+    def test_native_jpeg_matches_rgb_conversion_and_skips_alpha(self):
+        png, heic = self.out / "plain.png", self.out / "plain.heic"
+        ff("-f", "lavfi", "-i", "testsrc2=s=640x320", "-frames:v", "1", str(png))
+        media.apple_image(png, heic, "heic")
+        self.assertFalse(media.photo_jpeg(self.web / "clear.png", self.out / "alpha.jpg"))
+
+        def pixels(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt", "rgb24", "-f", "md5", "-"])
+
+        for src in (png, heic):
+            with self.subTest(src=src):
+                expected = self.out / "reference.jpg"
+                media.convert_image("jpg", jobs.readable(src, self.out, 0), expected)
+                with unittest.mock.patch.object(media, "convert_image", side_effect=AssertionError("unexpected fallback")):
+                    job, files = self.make(src, "jpg")
+                self.assertEqual(job["status"], "done", job["error"])
+                self.assertEqual(pixels(files[0]), pixels(expected))
+
     def test_gif_becomes_video(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=101x75:r=10:d=1", str(self.web / "loop.gif"))
         v = media.probe(self.saved("loop.gif", "mp4-h264", local=True))["video"]
@@ -185,6 +229,23 @@ class Offline(unittest.TestCase):
         out = md5(self.saved("clip.mp4", "mp4-h264"))
         self.assertTrue(out.startswith("MD5="))
         self.assertEqual(out, md5(self.web / "clip.mp4"))
+
+    def test_matching_lossless_streams_are_copied_only_when_compatible(self):
+        for fmt, codec in (("flac", "flac"), ("wav", "pcm_s16le"), ("aiff", "pcm_s16be")):
+            with self.subTest(fmt):
+                track = {"codec_name": codec, "bits_per_sample": 16, "sample_fmt": "s16",
+                         "sample_rate": "48000", "channels": 2}
+                opts = {"depth": "16", "rate": 0}
+                self.assertEqual(media._audio_args(fmt, track, opts), ["-c:a", "copy"])
+                for change in ({"rate": 44100}, {"depth": "24"}):
+                    self.assertNotIn("copy", media._audio_args(fmt, track, {**opts, **change}))
+                self.assertNotIn("copy", media._audio_args(fmt, {**track, "channels": 6}, opts))
+        src = self.web / "audio.mka"
+        ff("-f", "lavfi", "-i", "sine=r=48000:d=2", "-c:a", "flac", src)
+        dst = self.saved("audio.mka", "flac", local=True, depth="16")
+        def samples(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"])
+        self.assertEqual(samples(src), samples(dst))
 
     def test_stereo_by_default_and_surround_on_request(self):
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav"))["audio"]["channels"], 2)
@@ -217,11 +278,56 @@ class Offline(unittest.TestCase):
         a, b = self.saved("clip.mp4", "wav"), self.saved("clip.mp4", "wav")
         self.assertEqual((a.name, b.name), ("clip.wav", "clip (2).wav"))
 
+    def test_partial_media_is_not_saved_or_trashed(self):
+        broken = self.out / "cut.mp4"
+        ff("-i", str(self.web / "clip.mp4"), "-c", "copy", "-movflags", "+faststart", str(broken))
+        with broken.open("r+b") as stream:
+            stream.truncate(broken.stat().st_size // 2)
+        with unittest.mock.patch.object(jobs, "move_to_trash") as trash:
+            job, files = self.make(broken, "wav", trash=True)
+        self.assertEqual((job["status"], files), ("error", []))
+        trash.assert_not_called()
+
+    def test_output_checks_only_mapped_streams(self):
+        source = {"format": {"duration": 10}, "audio": {"duration": 4}, "video": {"duration": 10}}
+        result = {"format": {"duration": 4}, "audio": {"duration": 4}, "video": None}
+        media._check_result("wav", source, result)
+        result["audio"]["duration"] = 2
+        with self.assertRaisesRegex(media.MediaError, "ended early"):
+            media._check_result("wav", source, result)
+        with self.assertRaisesRegex(media.MediaError, "no readable video"):
+            media._check_result("mp4-h264", source, result)
+
+    def test_direct_image_stops_between_reads(self):
+        started, release = threading.Event(), threading.Event()
+
+        class Response(io.BytesIO):
+            headers = Message()
+            headers["Content-Type"] = "image/jpeg"
+            reads = 0
+
+            def read1(self, n):
+                self.reads += 1
+                started.set()
+                release.wait(3)
+                return super().read1(n)
+
+        response = Response(b"x" * 1_000_000)
+        with unittest.mock.patch.object(fetch.urllib.request, "urlopen", return_value=response):
+            jid = jobs.submit(self.base + "photo.jpg", "original", str(self.out), {})
+            self.assertTrue(started.wait(3))
+            jobs.cancel(jid)
+            release.set()
+            self.wait_until(lambda: jid not in jobs.THREADS)
+        self.assertEqual(response.reads, 1)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(jobs.public_jobs()[jid]["note"], "")
+
     def test_cancel_stops_at_once_and_keeps_only_what_can_continue(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
         jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})
-        while not (jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"]):
-            time.sleep(0.05)
+        self.wait_until(lambda: jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"],
+                        timeout=60)
         waiting = [jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {}) for _ in range(4)]
         for j in [jid, *waiting]:
             jobs.cancel(j)
@@ -308,11 +414,34 @@ class Offline(unittest.TestCase):
             self.assertEqual({n: z.read(n) for n in z.namelist()}, {"Mix.txt": b"a", "Mix (2).txt": b"b"})
         self.assertEqual(path.name, "Archive.zip")
 
+    def test_zip_trial_compression_is_bounded(self):
+        path = self.out / "sample.txt"
+        for size in (4096, 128 * 1024, 8 * 1024 * 1024):
+            path.write_bytes(b"x" * size)
+            with unittest.mock.patch.object(archive.zlib, "compress", wraps=archive.zlib.compress) as compress:
+                self.assertTrue(archive._shrinks(path, size))
+            self.assertLessEqual(sum(len(c.args[0]) for c in compress.call_args_list), size // 8)
+
     def test_zipping_a_folder_into_itself(self):
         (self.out / "x.txt").write_text("x")
         _, (path,) = self.make(self.out, "zip")
         with zipfile.ZipFile(path) as z:
             self.assertEqual([n for n in z.namelist() if "origo" in n or n.endswith(".zip")], [])
+
+    def test_zip_inside_source_protects_output_and_keeps_broken_link(self):
+        folder = self.out / "project"
+        folder.mkdir()
+        (folder / "missing").symlink_to("moved.txt")
+        (folder / "data.txt").write_text("keep me")
+        self.out = folder / "exports"
+        self.out.mkdir()
+        with unittest.mock.patch.object(jobs, "move_to_trash") as trash:
+            job, (path,) = self.make(folder, "zip", trash=True)
+        trash.assert_not_called()
+        self.assertIn("kept", job["note"])
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual(z.read("project/missing"), b"moved.txt")
+            self.assertEqual(z.read("project/data.txt"), b"keep me")
 
     def test_text_encodings(self):
         chinese = "这是一个测试文件，用来检查编码。春天来了，花都开了。\r\n第二行。"
@@ -324,9 +453,13 @@ class Offline(unittest.TestCase):
                 _, (path,) = self.make(src, "txt")
                 self.assertEqual(path.read_bytes().decode(), text)
         src.write_text("already fine", encoding="utf-8")
-        job, files = self.make(src, "txt")
+        with unittest.mock.patch.object(Path, "write_text", side_effect=AssertionError("redundant copy")):
+            job, files = self.make(src, "txt")
         self.assertEqual((job["status"], files), ("done", []))
         self.assertIn("already", job["note"])
+        src.write_bytes("remove the BOM".encode("utf-8-sig"))
+        _, (cleaned,) = self.make(src, "txt")
+        self.assertEqual(cleaned.read_bytes(), b"remove the BOM")
 
     def test_documents(self):
         src = self.out / "Essay 论文.md"
@@ -338,9 +471,18 @@ class Offline(unittest.TestCase):
                 _, (text,) = self.make(path, "txt")
                 self.assertIn("春天 café", text.read_text())
                 self.assertEqual(text.read_text().count("wrap"), 400)
-        job, files = self.make(made["pdf"], "png")
+        with unittest.mock.patch.object(docs, "open_pdf", wraps=docs.open_pdf) as open_pdf:
+            job, files = self.make(made["pdf"], "png")
+        open_pdf.assert_called_once_with(made["pdf"])
         self.assertEqual(len(files), docs.pages(made["pdf"]))
         self.assertEqual(media.probe(files[0])["video"]["width"], 1700)  # 8.5 inches at 200 dpi
+        page = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(files[0]), "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        self.assertLess(min(page), 128)  # the rendered page includes text, not just a white background
+        with unittest.mock.patch.object(media, "photo_jpeg", wraps=media.photo_jpeg) as jpeg:
+            _, pages = self.make(made["pdf"], "jpg")
+        self.assertEqual(len(pages), len(files))
+        self.assertTrue(all(call.args[0].suffix == ".jpg" for call in jpeg.call_args_list))
+        self.assertEqual(media.probe_image(pages[0])["video"]["width"], 1700)
         with zipfile.ZipFile(made["docx"], "a") as z:
             z.writestr("word/media/image1.png", "x")
         self.assertIn("pictures were left out", self.make(made["docx"], "pdf")[0]["note"])
@@ -363,10 +505,33 @@ class Offline(unittest.TestCase):
         _, (path,) = self.make([self.web / "photo.jpg", self.web / "clear.png"], "pdf-image")
         self.assertEqual(docs.pages(path), 2)
 
+    def test_webp_reads_png_without_rewriting_source(self):
+        original = (self.web / "clear.png").read_bytes()
+        with unittest.mock.patch.object(media, "to_png", side_effect=AssertionError("re-encoded PNG")):
+            result = self.saved("clear.png", "webp", local=True)
+        self.assertEqual((self.web / "clear.png").read_bytes(), original)
+        self.assertEqual(media.probe_image(result)["video"]["codec_name"], "webp")
+
     def test_webm_and_gif(self):
         for fmt, codec in (("webm", "vp9"), ("gif", "gif")):
             info = media.probe(self.saved("clip.mp4", fmt, local=True))
             self.assertEqual((info["video"]["codec_name"], bool(info["audio"])), (codec, fmt == "webm"))
+
+    def test_surround_video_to_gif_offers_no_sound(self):
+        job, (out,) = self.make(self.web / "surround.mp4", "gif")
+        self.assertEqual(job["offers"], [])
+        self.assertIsNone(media.probe(out)["audio"])
+
+    def test_matching_prores_and_pcm_are_kept(self):
+        path = self.saved("clip.mp4", "mov-prores", local=True)
+        job, files = self.make(path, "mov-prores")
+        self.assertIn("already", job["note"])
+        self.assertEqual(files, [])
+        info = media.probe(path)
+        self.assertFalse(media.copies_video("mov-prores", {**info["video"], "profile": "HQ"}))
+        self.assertFalse(media.copies_video("mov-prores", info["video"], 100))
+        info["audio"]["codec_name"] = "aac"
+        self.assertFalse(media.already("mov-prores", path, info, {}))
 
     def test_converting_to_the_same_format_makes_no_copy(self):
         for name, fmt in (("clip.mp4", "mp4-h264"), ("photo.jpg", "jpg"), ("clear.png", "png")):
@@ -411,8 +576,8 @@ class Offline(unittest.TestCase):
         page = {"entries": [{"webpage_url": "https://www.youtube.com/@x/videos", "entries": [video(1), video(2)]},
                             {"webpage_url": "https://www.youtube.com/@x/shorts", "entries": [video(2), video(3), None]}]}
         with unittest.mock.patch.object(tools, "run", return_value=(0, [json.dumps(page)])):
-            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", True), [video(n)["url"] for n in (1, 2, 3)])
-            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", False), ["https://www.youtube.com/@x"])
+            self.assertEqual(list(fetch.list_items("https://www.youtube.com/@x", True).values()), [video(n)["url"] for n in (1, 2, 3)])
+            self.assertEqual(list(fetch.list_items("https://www.youtube.com/@x", False).values()), ["https://www.youtube.com/@x"])
 
     def test_leftovers_of_a_crash_are_cleared(self):
         gone = subprocess.Popen(["true"])
@@ -444,6 +609,84 @@ class Offline(unittest.TestCase):
         self.assertFalse(part.exists())
         self.assertAlmostEqual(media.duration(media.probe(self.out / job["files"][0]["name"])), 2, delta=0.1)
 
+    def test_playlist_retry_skips_saved_and_never_reuses_a_different_clip(self):
+        first, second, replacement = (self.base + n for n in ("clip.mp4", "silent.mp4", "surround.mp4"))
+        a, b, c = (fetch._item_key({}, url) for url in (first, second, replacement))
+        finish = jobs.finish
+
+        def stop_second(jid, *args):
+            if jobs.JOBS[jid]["files"]:
+                jobs.cancel(jid)
+                tools.check()
+            return finish(jid, *args)
+
+        with unittest.mock.patch.object(fetch, "list_items", return_value={a: first, b: second}), \
+                unittest.mock.patch.object(jobs, "finish", side_effect=stop_second):
+            jid = jobs.submit(self.base, "mp4-h264", str(self.out), {}, everything=True)
+            self.wait_until(lambda: jobs.JOBS[jid]["status"] in jobs.ENDED and jid not in jobs.THREADS)
+        self.assertEqual(jobs.JOBS[jid]["status"], "cancelled")
+        self.assertTrue(any((self.out / f".origo-part-{jid}-{b}").glob("media-*.mp4")))
+        with unittest.mock.patch.object(fetch, "list_items", return_value={a: first, c: replacement}), \
+                unittest.mock.patch.object(fetch, "stream", wraps=fetch.stream) as stream:
+            retry = jobs.retry(jid)
+            self.wait_until(lambda: jobs.JOBS[retry]["status"] in jobs.ENDED and retry not in jobs.THREADS)
+        self.assertEqual(jobs.JOBS[retry]["status"], "done", jobs.JOBS[retry]["error"])
+        self.assertEqual([call.args[0] for call in stream.call_args_list], [replacement])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"clip.mp4", "surround.mp4"})
+        self.assertIsNotNone(media.probe(jobs.file_path(retry, 1))["audio"])
+        self.assertEqual(len(jobs.public_jobs()[retry]["files"]), 2)
+
+    def test_playlist_key_follows_media_across_url_changes(self):
+        entry = {"ie_key": "Youtube", "id": "abc"}
+        self.assertEqual(fetch._item_key(entry, "old"), fetch._item_key(entry, "new"))
+        self.assertNotEqual(fetch._item_key(entry, "old"), fetch._item_key({**entry, "id": "xyz"}, "old"))
+        generic = {"ie_key": "Generic", "id": "clip"}
+        self.assertNotEqual(fetch._item_key(generic, "a/clip"), fetch._item_key(generic, "b/clip"))
+
+    def test_same_workspace_tracks_the_actual_stream(self):
+        with jobs.workspace(self.out) as tmp:
+            old, _ = fetch.stream(self.base + "silent.mp4", "mp4-h264", tmp, {})
+            new, _ = fetch.stream(self.base + "clip.mp4", "mp4-h264", tmp, {})
+            self.assertNotEqual(old, new)
+            self.assertIsNone(media.probe(old)["audio"])
+            self.assertIsNotNone(media.probe(new)["audio"])
+            data = new.read_bytes()
+            half = len(data) // 2
+            new.rename(new.with_suffix(".mp4.part")).write_bytes(data[:half])
+            Quiet.ranges.clear()
+            resumed, _ = fetch.stream(self.base + "clip.mp4", "mp4-h264", tmp, {})
+            self.assertIn(("clip.mp4", half), Quiet.ranges)
+            self.assertEqual(resumed.read_bytes(), data)
+
+    def test_only_one_retry_after_worker_releases_files(self):
+        running, release = threading.Event(), threading.Event()
+        calls = []
+
+        def stall(jid, *args):
+            calls.append(jid)
+            if len(calls) == 1:
+                running.set()
+                release.wait(5)
+                tools.check()
+
+        with unittest.mock.patch.object(jobs, "run_streams", side_effect=stall), ThreadPoolExecutor(max_workers=2) as pool:
+            jid = jobs.submit(self.base, "wav", str(self.out), {})
+            self.assertTrue(running.wait(3))
+            jobs.cancel(jid)
+            retries = [pool.submit(jobs.retry, jid) for _ in range(2)]
+            try:
+                with self.assertRaises(TimeoutError):
+                    retries[0].result(0.1)
+                self.assertEqual(calls, [jid])
+            finally:
+                release.set()
+            ids = [r.result(3) for r in retries]
+            self.assertEqual(ids.count(None), 1)
+            again = next(i for i in ids if i)
+            self.wait_until(lambda: jobs.JOBS[again]["status"] == "done")
+        self.assertEqual(calls, [jid, again])
+        self.assertNotIn(jid, jobs.JOBS)
+
     def test_clearing_a_stopped_download_deletes_its_parts(self):
         part = self.out / ".origo-part-gone-0"
         part.mkdir()
@@ -457,6 +700,40 @@ class Offline(unittest.TestCase):
         self.assertNotRegex(html, r'(src|href)="(?!\$|data:)|fetch\(|localhost')
         self.assertIn("pywebviewready", html)
 
+    def test_private_link_stays_out_of_the_page_and_exported_comment(self):
+        name = "clip.mp4?signature=sample#position"
+        with unittest.mock.patch.object(jobs, "JOBS", {}):
+            job = self.grab(name, "mp4-h264")
+            self.assertEqual(job["status"], "done", job["error"])
+            self.assertEqual(job["url"], self.base + "clip.mp4")
+            self.assertNotIn("signature", json.dumps(job))
+            self.assertEqual(next(iter(jobs.JOBS.values()))["request"]["source"], self.base + name)
+            output = self.out / job["files"][0]["name"]
+            self.assertEqual(media.probe(output)["format"]["tags"]["comment"], job["url"])
+
+    def test_display_links_and_errors_omit_private_parameters(self):
+        link = "https://user@example.org:8443/file?a=sample#secret"
+        self.assertEqual(fetch.public_link(link), "https://example.org:8443/file")
+        self.assertEqual(fetch.friendly(["ERROR: failed " + link]), "failed https://example.org:8443/file")
+        watch = "https://www.youtube.com/watch?v=abcdefghijk"
+        self.assertEqual(fetch.public_link(watch + "&list=sample"), watch)
+        self.assertEqual(fetch.public_link("https://[invalid"), "")
+
+    def test_state_files_are_private_and_failed_writes_leave_no_parts(self):
+        settings = self.out / "support" / "settings.json"
+        with unittest.mock.patch.object(app, "SETTINGS_FILE", settings):
+            app.save_settings({"notify": False})
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            settings.chmod(0o644)
+            self.assertFalse(app.load_settings()["notify"])
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(TypeError):
+                app.save_settings({"choices": {"bad": object()}})
+            self.assertEqual(list(settings.parent.iterdir()), [settings])
+            self.assertFalse(app.load_settings()["notify"])
+        with jobs.workspace(self.out, keep="abc-0") as folder:
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
     def test_history_comes_back_and_can_be_retried_and_cleared(self):
         here = self.out / "support"
         with unittest.mock.patch.multiple(jobs, JOBS={}, _history=None, _covers=jobs._covers):
@@ -465,7 +742,13 @@ class Offline(unittest.TestCase):
             self.assertTrue(self.grab("clip.mp4", "mp4-h265")["cover"])
             self.assertEqual(self.grab("silent.mp4", "wav", local=True)["status"], "error")
             self.wait_until(lambda: len(json.loads((here / "history.json").read_text())) == 2)
+            self.assertEqual((here / "history.json").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((here / "covers").stat().st_mode & 0o777, 0o700)
             saved = list(jobs.public_jobs().items())
+            legacy = json.loads((here / "history.json").read_text())
+            legacy[saved[0][0]]["url"] += "?private=example"
+            (here / "history.json").write_text(json.dumps(legacy))
+            (here / "covers" / "unrelated.jpg").touch()
             jobs.JOBS.clear()
             jobs.open_history(here)  # as the next launch does
             self.assertEqual(list(jobs.public_jobs().items()), saved)
@@ -477,10 +760,11 @@ class Offline(unittest.TestCase):
             self.assertNotIn(failed, jobs.JOBS)
             kept = jobs.file_path(done, 0)
             jobs.clear([done, again])
-            self.assertEqual((jobs.JOBS, list((here / "covers").iterdir()), kept.is_file()), ({}, [], True))
+            self.assertEqual((jobs.JOBS, [p.name for p in (here / "covers").iterdir()], kept.is_file()), ({}, ["unrelated.jpg"], True))
 
-    def wait_until(self, ready):
-        for _ in range(300):
+    def wait_until(self, ready, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if ready():
                 return
             time.sleep(0.05)
@@ -490,24 +774,49 @@ class Offline(unittest.TestCase):
         calls, state = [], dict(update.state)
 
         def brew(*args, timeout=0):
-            if args[0] == "outdated" and args[-1] != "--json=v2":
-                raise update.UpdateError("Homebrew fails here when a named formula is outdated")
+            if args[0] == "info":
+                self.assertEqual(args[1:], ("--formula", "--json=v2", "yt-dlp"))
             calls.append(args[0])
             if args[0] == "upgrade":
                 self.assertFalse(jobs.THREADS or jobs.READY.is_set())
             return {"list": "yt-dlp 1\norigo 1.0.0\n", "--repository": "/nowhere",
-                    "outdated": '{"formulae": [{"name": "yt-dlp", "current_version": "2"}]}'}.get(args[0], "")
+                    "info": json.dumps({"formulae": [{"name": "yt-dlp", "full_name": "yt-dlp", "outdated": True,
+                                                      "pinned": False, "versions": {"stable": "2"}, "revision": 0}]})}.get(args[0], "")
         with unittest.mock.patch.object(update, "brew", brew), unittest.mock.patch.dict(jobs.THREADS, {"busy": 0}):
             t = threading.Thread(target=update.check, args=(True,))
             t.start()
             self.wait_until(lambda: update.state["status"] == "updating")
             self.assertNotIn("upgrade", calls)
-            jobs.THREADS.clear()
+            with jobs.FINISHED:
+                jobs.THREADS.clear()
+                jobs.FINISHED.notify_all()
             t.join(5)
         self.assertEqual((update.state["status"], update.state["text"], jobs.READY.is_set()),
                          ("idle", "The downloaders are up to date.", True))
         self.assertIn("upgrade", calls)
         update.state.update(state)
+
+    def test_updater_checks_the_published_tap_and_respects_pins(self):
+        app_info = dict(name="origo", full_name=update.ORIGO, outdated=True, pinned=False, versions={"stable": "1.1.0"}, revision=0)
+        data = {"formulae": [app_info, {**app_info, "full_name": "local/origo/origo"},
+                             {**app_info, "name": "yt-dlp", "full_name": "yt-dlp", "pinned": True}]}
+        with unittest.mock.patch.object(update, "brew", return_value=json.dumps(data)) as brew:
+            self.assertEqual(update.outdated([]), [])
+            self.assertEqual(update.outdated(["origo", "yt-dlp"]), [{"name": "origo", "version": "1.1.0"}])
+            brew.assert_called_once_with("info", "--formula", "--json=v2", update.ORIGO, "yt-dlp")
+
+    def test_only_finished_unchanged_queue_rows_are_cached(self):
+        row = {"status": "done", "offers": [], "files": [{"name": "song", "path": "/private", "item": "hidden"}],
+               "request": {"source": "private"}}
+        rows = {"a": row, "b": {**row, "status": "converting"}, "c": {**row, "offers": [{"id": "all"}]}}
+        with unittest.mock.patch.object(jobs, "JOBS", rows):
+            api = app.Api()
+            self.assertEqual(api.jobs()[0][1]["files"], [{"name": "song"}])
+            known = dict(api.jobs(["a", "b", "c", "gone"]))
+            self.assertEqual(list(known), list(rows))
+            self.assertIsNone(known["a"])
+            self.assertEqual(known["b"]["status"], "converting")
+            self.assertTrue(known["c"]["offers"])
 
     def test_names(self):
         self.assertEqual(jobs.safe_name("AC/DC: Live\n"), "AC-DC- Live")
@@ -554,6 +863,13 @@ class Offline(unittest.TestCase):
                 r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f), *order(f, int(size or 0)),
                                     "--print", "format_id"], capture_output=True, text=True)
                 self.assertEqual(r.stdout.strip(), ids, r.stderr)
+        data = json.loads(meta.read_text())
+        data["formats"][2]["acodec"] = "opus"
+        meta.write_text(json.dumps(data))
+        for f, expected in (("m4a", "surround"), ("mp4-h264", "hd-h264+surround")):
+            r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f, True),
+                                *order(f, 1080), "--print", "format_id"], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), expected, r.stderr)
 
 
 if __name__ == "__main__":

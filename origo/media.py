@@ -1,7 +1,12 @@
 """Reading media files with ffprobe and converting them with ffmpeg."""
 import json
+import re
 import shutil
 import subprocess
+
+import objc
+import Quartz
+from Foundation import NSURL
 
 from . import tools
 from .formats import FORMATS
@@ -105,9 +110,12 @@ def to_sdr(fmt_id, v):
 def copies_video(fmt_id, v, resolution=0):
     """True if the source video already is what was asked for, so it can be kept bit for bit."""
     depth_ok = {"h264": ("yuv420p", "yuvj420p"), "hevc": ("yuv420p", "yuvj420p", "yuv420p10le"),
-                "av1": ("yuv420p", "yuv420p10le"), "vp9": ("yuv420p", "yuv420p10le")}
+                "av1": ("yuv420p", "yuv420p10le"), "vp9": ("yuv420p", "yuv420p10le"),
+                "prores": ("yuv422p10le",)}
     codec = FORMATS[fmt_id]["video"]
-    return v["codec_name"] == codec and v.get("pix_fmt") in depth_ok.get(codec, ()) and not _needs_scaling(v, resolution)
+    return (v["codec_name"] == codec and v.get("pix_fmt") in depth_ok.get(codec, ())
+            and (codec != "prores" or v.get("profile") == "Standard")
+            and not _needs_scaling(v, resolution) and not to_sdr(fmt_id, v))
 
 
 def _video_args(fmt_id, v, resolution):
@@ -122,26 +130,29 @@ def _video_args(fmt_id, v, resolution):
         "mp4-av1": ["-c:v", "libsvtav1", "-crf", "20", "-preset", "8", "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
         "webm": ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-cpu-used", "3",
                  "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
-        "gif": ["-c:v", "gif", "-loop", "0"],
     }[fmt_id]
+    filters = _video_filters(fmt_id, v, resolution)
+    if filters:
+        args += ["-vf", ",".join(filters)]
+    colour = _colour(dict.fromkeys(("color_primaries", "color_transfer", "color_space"), "bt709") if to_sdr(fmt_id, v) else v)
+    fps = constant_fps(v)
+    return args + (["-fps_mode", "cfr", "-r", fps] if fps else []) + colour
+
+
+def _video_filters(fmt_id, v, resolution):
     filters = []
+    if fmt_id == "gif":
+        # Discard surplus frames before scaling and tone mapping in both palette passes.
+        rate = max(1, min(20, round(_ratio(v.get("avg_frame_rate")) or 20)))
+        filters.append(f"fps={rate}")
     if _needs_scaling(v, resolution):  # by the short side, so a tall 1080p video is 1080 wide
         filters.append(f"scale='if(gt(iw,ih),-2,{resolution})':'if(gt(iw,ih),{resolution},-2)':flags=lanczos")
     elif v["width"] % 2 or v["height"] % 2:
         filters.append("crop=trunc(iw/2)*2:trunc(ih/2)*2")
-    colour = _colour(v)
     if to_sdr(fmt_id, v):  # tone-mapped by macOS, so it looks the same as Apple's own conversion
         filters.append("format=p010le,hwupload,scale_vt=color_matrix=bt709:color_primaries=bt709:"
                        "color_transfer=bt709,hwdownload,format=p010le,format=yuv420p")
-        colour = _colour(dict.fromkeys(("color_primaries", "color_transfer", "color_space"), "bt709"))
-    if fmt_id == "gif":  # its own 256 colours, picked from the clip
-        rate = min(20, round(_ratio(v.get("avg_frame_rate")) or 20))
-        filters += [f"fps={rate}", "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"]
-        return args + ["-vf", ",".join(filters)]
-    if filters:
-        args += ["-vf", ",".join(filters)]
-    fps = constant_fps(v)
-    return args + (["-fps_mode", "cfr", "-r", fps] if fps else []) + colour
+    return filters
 
 
 def _audio_args(fmt_id, a, opts):
@@ -150,10 +161,15 @@ def _audio_args(fmt_id, a, opts):
     downmix = a["channels"] > 2 and (not opts.get("surround") or codec == "mp3")
     if codec == a["codec_name"] and codec in ("aac", "opus", "mp3") and not downmix:
         return ["-c:a", "copy"]
+    unchanged = not downmix and (not rate or int(a["sample_rate"]) == rate)
+    if unchanged and codec == a["codec_name"] == "flac" and str(bits(a)) == depth:
+        return ["-c:a", "copy"]
     wide = a["channels"] > 2 and not downmix
     if codec == "pcm":
         end = "be" if f["ext"] == "aiff" else "le"
         args = ["-c:a", {"16": "pcm_s16", "24": "pcm_s24", "32f": "pcm_f32"}[depth] + end]
+        if unchanged and args[1] == a["codec_name"]:
+            return ["-c:a", "copy"]
     else:
         args = {"aac": ["-c:a", "aac_at", "-b:a", "640k" if wide else "320k"],
                 "opus": ["-c:a", "libopus", "-b:a", "510k" if wide else "256k"],
@@ -176,10 +192,10 @@ def _audio_args(fmt_id, a, opts):
     return args + (["-af", ",".join(chain)] if chain else [])
 
 
-def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None):
+def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=False):
     """The ffmpeg command that turns a file into the chosen format. tags=None keeps the file's own tags."""
     f, v, a, opts = FORMATS[fmt_id], info["video"], info["audio"], opts or {}
-    cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y"]
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y", "-xerror", "-abort_on", "empty_output_stream"]
     if v and f["kind"] == "video" and to_sdr(fmt_id, v):
         cmd += ["-init_hw_device", "videotoolbox=vt"]
     cmd += ["-i", str(src)]
@@ -188,10 +204,20 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None):
         if not a:
             raise MediaError("There's no sound in that. Pick a video format instead.")
         cmd += ["-map", f"0:{a['index']}", "-vn"]
+    elif not v:
+        raise MediaError("There's no video in that. Pick an audio format instead.")
+    elif fmt_id == "gif":
+        # A single split filter buffers the entire clip until the palette arrives at EOF.
+        palette = dst.with_name("palette.png")
+        filters = ",".join(_video_filters(fmt_id, v, opts.get("resolution")))
+        if make_palette:
+            return [*cmd, "-map", f"0:{v['index']}", "-vf", f"{filters},palettegen=stats_mode=diff",
+                    "-frames:v", "1", "-update", "1", str(palette)]
+        cmd += ["-i", str(palette), "-filter_complex",
+                f"[0:{v['index']}]{filters}[clip];[clip][1:v]paletteuse=dither=sierra2_4a[gif]",
+                "-map", "[gif]", "-c:v", "gif", "-loop", "0"]
     else:
-        if not v:
-            raise MediaError("There's no video in that. Pick an audio format instead.")
-        cmd += ["-map", f"0:{v['index']}", *(["-map", f"0:{a['index']}"] if a and fmt_id != "gif" else []),
+        cmd += ["-map", f"0:{v['index']}", *(["-map", f"0:{a['index']}"] if a else []),
                 *_video_args(fmt_id, v, opts.get("resolution"))]
     if a and fmt_id != "gif":
         cmd += _audio_args(fmt_id, a, opts)
@@ -225,17 +251,50 @@ def check_space(fmt_id, info, folder, resolution=0):
 
 
 def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct: None):
-    cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags)
+    """Return the checked output probe. A successful process can still report a partial input."""
     total = duration(info)
 
     def line(text):
         key, _, val = text.partition("=")
         if key == "out_time_us" and val.isdigit() and total:
             on_progress(min(99.0, int(val) / 1e4 / total))
-    code, log = tools.run(cmd, line)
-    if code:
-        why = [x for x in log if " " in x and not x.startswith(("bitrate=", "speed=", "fps="))]
-        raise MediaError("Couldn't convert that file. " + (why[-1][:200] if why else ""))
+        # Drop machine-readable progress from the error log, even on multi-hour conversions.
+        if re.match(r"^\w+=", text):
+            return False
+
+    for first_pass in ([True, False] if fmt_id == "gif" else [False]):
+        cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags, make_palette=first_pass)
+        code, log = tools.run(cmd, line)
+        if any("partial file" in x.lower() for x in log):
+            raise MediaError("The source file is incomplete. Try again with a complete copy.")
+        if code:
+            raise MediaError("Couldn't convert that file. " + (log[-1][:200] if log else ""))
+    tools.check()
+    result = probe(dst)
+    _check_result(fmt_id, info, result)
+    return result
+
+
+def _check_result(fmt_id, source, result):
+    """Compare only mapped streams. Extracting a short soundtrack from a long film is valid."""
+    expected = ["audio"] if FORMATS[fmt_id]["kind"] == "audio" else ["video"]
+    if expected == ["video"] and source["audio"] and fmt_id != "gif":
+        expected.append("audio")
+    for kind in expected:
+        if not result[kind]:
+            raise MediaError(f"The conversion produced no readable {kind}.")
+        before = float(source[kind].get("duration") or 0)
+        after = float(result[kind].get("duration") or 0)
+        if not before and (len(expected) == 2 or not (source["audio"] and source["video"])):
+            # Container duration is only meaningful for the whole output.
+            before, after = duration(source), duration(result)
+        if not after:
+            after = duration(result)
+        # Allow encoder padding and frame rounding, especially for low frame-rate video.
+        fps = _ratio(result[kind].get("avg_frame_rate"))
+        tolerance = max(0.25, 2 / fps if fps else 0)
+        if before and after and after + tolerance < before:
+            raise MediaError(f"The converted {kind} ended early ({after:.2f} of {before:.2f} seconds).")
 
 
 def already(fmt_id, src, info, opts):
@@ -250,11 +309,88 @@ def already(fmt_id, src, info, opts):
         return False
     if not a:
         return f["kind"] == "video"
+    if fmt_id == "mov-prores":
+        return a["codec_name"] == "pcm_s24le" and (a["channels"] <= 2 or bool(opts.get("surround")))
     if f.get("audio") in ("pcm", "flac"):
         depth = "32f" if a["codec_name"].startswith("pcm_f32") else str(bits(a))
         same = a["codec_name"].startswith(f["audio"]) and depth == opts["depth"] and opts["rate"] in (0, int(a["sample_rate"]))
         return same and (a["channels"] <= 2 or bool(opts.get("surround")))
     return _audio_args(fmt_id, a, opts) == ["-c:a", "copy"]
+
+
+IMAGE_CODECS = {"public.jpeg": "mjpeg", "public.png": "png", "public.tiff": "tiff", "org.webmproject.webp": "webp",
+                "public.heic": "HEIC", "public.heif": "HEIC", "com.compuserve.gif": "gif", "com.microsoft.bmp": "bmp"}
+
+
+def probe_image(path):
+    """Read image headers in process. Keep ffprobe for types ImageIO doesn't recognise."""
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        codec = IMAGE_CODECS.get(Quartz.CGImageSourceGetType(src)) if src else None
+        if codec and Quartz.CGImageSourceGetCount(src):
+            props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
+            if props and props.get("PixelWidth") and props.get("PixelHeight"):
+                v = {"codec_name": codec, "width": int(props["PixelWidth"]), "height": int(props["PixelHeight"]),
+                     "orientation": int(props.get("Orientation", 1))}
+                if codec == "png" and v["orientation"] == 1 and props.get("Depth") == 8 and props.get("ColorModel") == "RGB":
+                    v["reusable_png"] = Quartz.CGImageSourceGetCount(src) == 1
+                return {"video": v, "audio": None, "format": {}}
+    return probe(path)
+
+
+def image_cover(path, dst):
+    """Read an embedded preview or downsample the first image without starting ffmpeg."""
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        if not src or not Quartz.CGImageSourceGetCount(src):
+            return False
+        options = {Quartz.kCGImageSourceCreateThumbnailFromImageIfAbsent: True,
+                   Quartz.kCGImageSourceCreateThumbnailWithTransform: True, Quartz.kCGImageSourceThumbnailMaxPixelSize: 320}
+        image = Quartz.CGImageSourceCreateThumbnailAtIndex(src, 0, options)
+        return bool(image) and write_jpeg(image, dst, 0.85)
+
+
+def write_jpeg(image, dst, quality):
+    out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(dst)), "public.jpeg", 1, None)
+    if not out:
+        return False
+    Quartz.CGImageDestinationAddImage(out, image, {Quartz.kCGImageDestinationLossyCompressionQuality: quality})
+    return Quartz.CGImageDestinationFinalize(out)
+
+
+def photo_jpeg(path, dst):
+    """Encode upright, opaque RGB photos directly. False asks the caller to use the general converter."""
+    if path.suffix.lower() not in (".png", ".heic", ".heif"):
+        return False
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        if not src or not Quartz.CGImageSourceGetCount(src):
+            return False
+        kind = IMAGE_CODECS.get(Quartz.CGImageSourceGetType(src))
+        props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
+        if (kind not in ("png", "HEIC") or not props or props.get("Orientation", 1) != 1
+                or props.get("ColorModel") != "RGB" or props.get("Depth") != 8 or props.get("HasAlpha")):
+            return False
+        image = Quartz.CGImageSourceCreateImageAtIndex(src, 0, {Quartz.kCGImageSourceShouldCacheImmediately: True})
+        if not image or Quartz.CGImageSourceGetStatusAtIndex(src, 0) != Quartz.kCGImageStatusComplete:
+            raise MediaError("Couldn't read that image.")
+        if Quartz.CGImageGetAlphaInfo(image) not in (
+                Quartz.kCGImageAlphaNone, Quartz.kCGImageAlphaNoneSkipLast, Quartz.kCGImageAlphaNoneSkipFirst):
+            return False
+        if kind == "HEIC":
+            # Force the same RGB conversion as a PNG intermediate, keeping the original colour space.
+            w, h = Quartz.CGImageGetWidth(image), Quartz.CGImageGetHeight(image)
+            space = Quartz.CGImageGetColorSpace(image)
+            ctx = Quartz.CGBitmapContextCreate(None, w, h, 8, 0, space, Quartz.kCGImageAlphaNoneSkipLast)
+            if not ctx:
+                return False
+            Quartz.CGContextDrawImage(ctx, ((0, 0), (w, h)), image)
+            image = Quartz.CGBitmapContextCreateImage(ctx)
+        tools.check()
+        return bool(image) and write_jpeg(image, dst, 1.0)
 
 
 def to_png(src, dst, flatten=False, temporary=False):
@@ -279,18 +415,21 @@ def apple_image(src, dst, kind):
         raise MediaError("Couldn't read that image.")
 
 
-def convert_image(fmt_id, src, dst):
+def convert_image(fmt_id, src, dst, *, reuse_png=False):
     if fmt_id == "png":
         return to_png(src, dst)
-    flat = dst.with_name(dst.stem + "-flat.png")
-    to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"), temporary=True)  # these have no transparency, so it goes onto white
+    # cwebp reads upright 8-bit PNGs directly, including the alpha channel and ICC profile.
+    flat = src if fmt_id == "webp" and reuse_png else dst.with_name(dst.stem + "-flat.png")
+    if flat != src:
+        to_png(src, flat, flatten=fmt_id in ("jpg", "pdf-image"), temporary=True)
     if fmt_id == "webp":
         code, _ = tools.run(["cwebp", "-quiet", "-mt", "-q", "90", "-metadata", "icc", str(flat), "-o", str(dst)])
         if code:
             raise MediaError("Couldn't save that as WebP. The largest a WebP can be is 16,383 pixels across.")
     else:
         apple_image(flat, dst, {"jpg": "jpeg", "pdf-image": "pdf"}.get(fmt_id, fmt_id))
-    flat.unlink()
+    if flat != src:
+        flat.unlink()
 
 
 def make_cover(src, dst):

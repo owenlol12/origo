@@ -6,6 +6,7 @@ names can turn into gibberish on Windows. These leave the junk out, mark every n
 import os
 import re
 import stat
+import time
 import unicodedata
 import zipfile
 import zlib
@@ -51,11 +52,13 @@ def _shrinks(path, size):
     """Try a few pieces, so video and MP3s aren't slowly compressed for nothing."""
     if size < 4096:
         return True
+    # Trial compression should cost at most an eighth of a full pass, even for small files.
+    sample = min(CHUNK // 4, size // 24)
     raw = packed = 0
     with open(path, "rb") as f:
-        for start in {0, size // 2, max(0, size - CHUNK // 4)}:
+        for start in (0, (size - sample) // 2, size - sample):
             f.seek(start)
-            piece = f.read(CHUNK // 4)
+            piece = f.read(sample)
             raw, packed = raw + len(piece), packed + len(zlib.compress(piece, 6))
     return packed < raw * 0.99
 
@@ -63,7 +66,12 @@ def _shrinks(path, size):
 def make(sources, dst, on_progress=lambda p: None):
     """Write and check the zip. Returns (number of files, their total size)."""
     found = list_files(sources)
-    sizes = {p: p.stat().st_size for p, _ in found if p.is_file() and not p.is_symlink()}
+    sizes = {}
+    for path, _ in found:
+        tools.check()
+        attrs = path.lstat()
+        if stat.S_ISREG(attrs.st_mode):
+            sizes[path] = attrs.st_size
     total, done = sum(sizes.values()), 0
 
     def moved(n):
@@ -74,15 +82,24 @@ def make(sources, dst, on_progress=lambda p: None):
 
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path, name in found:
+            tools.check()
             try:
-                info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
-                if path.is_symlink():  # kept as a link, as Mac apps need
-                    info = zipfile.ZipInfo(name, info.date_time)
+                attrs = path.lstat()
+                if stat.S_ISLNK(attrs.st_mode):  # from_file follows the link, whose target might not exist
+                    stamp = time.localtime(attrs.st_mtime)[:6]
+                    info = zipfile.ZipInfo(name, stamp if 1980 <= stamp[0] <= 2107 else (1980, 1, 1, 0, 0, 0))
                     info.create_system, info.external_attr = 3, (stat.S_IFLNK | 0o755) << 16
                     z.writestr(info, _name(os.readlink(path)))
-                elif info.is_dir():
+                    continue
+                if stat.S_ISDIR(attrs.st_mode):
+                    info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
                     z.writestr(info, b"")
-                elif path in sizes:  # not a socket or a device
+                elif path in sizes and stat.S_ISREG(attrs.st_mode):  # not a socket or a device
+                    stamp = time.localtime(attrs.st_mtime)[:6]
+                    stamp = min(max(stamp, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
+                    info = zipfile.ZipInfo(name, stamp)
+                    info.external_attr = (attrs.st_mode & 0xffff) << 16
+                    info.file_size = attrs.st_size
                     info.compress_type = zipfile.ZIP_DEFLATED if _shrinks(path, sizes[path]) else zipfile.ZIP_STORED
                     info.compress_level = 6  # the zip standard: level 9 took a third longer for 0.2% smaller
                     with open(path, "rb") as src, z.open(info, "w") as out:

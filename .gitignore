@@ -1,10 +1,57 @@
+# macOS, editors and local assistant notes
 .DS_Store
+._*
+.idea/
+.vscode/
+/.claude/
+/.codex/
+/CLAUDE.md
+/CLAUDE.local.md
+
+# Python, tests and packaged builds
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
 build/
 dist/
+*.app/
+
+# Local credentials, signing material and browser exports
+.env
+.env.*
+!.env.example
+.envrc
+.netrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+cookies*.txt
+cookies*.json
+*.cookies.txt
+*.cookies
+*.sqlite*
+*.har
+
+# Origo state, downloader metadata and temporary files
 .origo-*/
+settings.json
+history.json
+covers/
+*.info.json
+*.part
+*.ytdl
+*.log
+
+# Generated media and archives
 *.wav
 *.aiff
 *.flac
@@ -13,7 +60,17 @@ dist/
 *.mp3
 *.mp4
 *.mov
-/.claude/
 *.webm
 *.gif
+*.mkv
+*.heic
+*.jpeg
+*.jpg
+*.png
+*.tiff
+*.webp
+*.pdf
 *.zip
+*.dmg
+!docs/light.png
+!docs/dark.png

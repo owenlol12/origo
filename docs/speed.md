@@ -24,14 +24,61 @@ How Origo downloads:
 - **Four pieces at once for split streams** (HLS and DASH), which many sites use. With one at a time, each piece waits for
   a request to cross the internet and back. That matters on fast connections, not on this one.
 - **Up to three links at the same time.** Together they still share one connection.
-- **Stopped and failed downloads continue** from where they stopped when you press Try again.
+- **Try again** resumes supported streams and skips playlist entries already saved.
 
 Not measured: a connection faster than 10 Mbps. aria2c timed faster at first, but only because it reserves the
 file's full size on disk before the data arrives. Timed on whole downloads, as above, it wasn't.
 
 Origo doesn't upload anything.
 
-## Converting and zipping
+## Additional measurements for 1.1.0
+
+These compare the first optimization pass below with the final changes on December 19, 2026.
+Each time is the median of three runs per version on the same M2 Max, alternating versions.
+
+| Workload | First pass | Updated |
+|---|---:|---:|
+| Six text PDF pages to JPEG at 200 dpi | 0.924 s | 0.183 s |
+| 1920 × 1080 RGB PNG to WebP | 0.220 s | 0.114 s |
+| Extract two minutes of 16-bit stereo FLAC from Matroska | 0.286 s | 0.181 s |
+| 3 seconds of 1280 × 720 video at 60 fps to a 360p GIF | 0.940 s | 0.833 s |
+| Write and verify a ZIP of 2,000 small text files | 0.140 s | 0.130 s |
+| Recognise an existing 10 MiB UTF-8 text file | 10.5 ms | 2.1 ms |
+
+The PDF pages, WebP, GIF and ZIP matched byte for byte. The decoded audio samples matched.
+The text check avoided writing a duplicate. The media fixtures used FFmpeg's test pattern and sine generator.
+
+With 200 finished image jobs and one active job, the combined JSON request and response for a queue refresh
+fell from 61,890 to 6,708 bytes, excluding thumbnails. The first refresh still sends the full list.
+
+## Local benchmarks on December 17, 2026
+
+Each number is the median of three runs on the same 12-core M2 Max with FFmpeg 9.1.
+The baseline is commit `6a28d87`. Both versions used the same generated inputs, alternating which ran first.
+Photo timings include the queue, preview and output checks. Gallery timings start with files on disk.
+
+| Workload | Baseline | Updated |
+|---|---:|---:|
+| 4032 × 3024 Display P3 HEIC to JPG | 1.216 s | 0.191 s |
+| Same HEIC to PNG | 1.206 s | 0.677 s |
+| 4032 × 3024 opaque PNG to JPG | 0.764 s | 0.304 s |
+| Save 100 original 640 × 360 JPGs, local processing only | 3.078 s | 0.044 s |
+| Write and verify a 64 MiB ZIP | 1.113 s | 0.263 s |
+| Encode a 12-second 640 × 360 GIF at 20 fps | 2.077 s | 2.094 s |
+| Peak FFmpeg memory for that GIF | 291.9 MiB | 63.1 MiB |
+
+The photo tests used FFmpeg's `testsrc2` pattern and compared decoded RGB pixels and colour profiles.
+Both matched on these inputs. ImageIO reads common headers and makes previews in process. Upright, opaque
+8-bit RGB PNG and HEIC photos can go straight to JPEG. Other images still use the general converter for
+rotation, transparency or colour handling.
+
+The gallery used 100 copies of a single test image. Actual downloads also take time on the network.
+The ZIP contained 512 files of 128 KiB each, half repeated text and half seeded random bytes. Trial compression
+reads at most one eighth of each file, capped at 768 KiB. Every ZIP is still read back. The GIF benchmark
+timed FFmpeg and measured peak resident memory for the larger of two passes. The ZIP, gallery files and GIF
+matched the baseline byte for byte. These measurements describe these fixtures, and will vary with file contents.
+
+## Earlier conversion benchmarks
 
 These use the Mac's processor and disk, not the network.
 

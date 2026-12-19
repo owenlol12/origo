@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/owenlol12/origo/security/advisories/new
+    about: Send sensitive security reports directly to the maintainer.
   - name: A site isn't supported
     url: https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md
     about: Origo can save from the sites yt-dlp and gallery-dl support. Ask those projects for new ones.
