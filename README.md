@@ -49,8 +49,10 @@ Homebrew builds the app on your Mac, which takes about a minute. The full name o
 - Text files in old Chinese, Japanese and Western encodings are recognised, and saved as UTF-8.
 - Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
 - Origo never overwrites a file. It adds (2), (3) and so on.
-- A stopped or failed download continues where it stopped when you press Try again. Its unfinished part is hidden in the
-  save folder, and goes when the file is saved, when you clear it from the list, or after a week.
+- Try again resumes audio and video downloads when the site supports it. Playlist retries skip files already saved.
+  Unfinished parts are hidden in the save folder and go away on success, when cleared, or after a week.
+- **Move originals to the Trash** starts off. If you turn it on, Origo keeps the original when a conversion fails
+  or when moving a folder would also move the new ZIP.
 - Downloads run as fast as your connection allows. [Speed](docs/speed.md) shows the measurements.
 - When a video has surround sound, or a link holds a whole playlist, Origo tells you and offers it.
 

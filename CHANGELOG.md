@@ -7,13 +7,23 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Stopped and failed downloads continue where they stopped when you press Try again.
+- Try again resumes supported audio and video downloads. Playlist retries skip items already saved, even after a reorder.
 
 ### Changed
 
 - Videos that sites send in many small pieces download four pieces at a time, which is faster on fast connections.
-- Converting photos is about twice as fast, and up to six convert at once instead of three.
-- Zips are made at the standard level 6, a third faster than level 9 and 0.15% bigger.
+- Origo uses macOS to read photo details and previews, and converts common photos with fewer temporary files.
+- GIF encoding uses less memory. Matching ProRes 422 Standard videos can skip re-encoding.
+- ZIP uses level 6 and samples smaller portions of files before deciding whether to compress them.
+
+### Fixed
+
+- An interrupted download could resume with bytes from a different playlist item. Retry now waits for cancellation to finish.
+- Incomplete conversions report an error and keep the original.
+- “Move originals to the Trash” works after a fresh opt-in. A folder containing its own ZIP stays in place.
+- “One per item” makes separate ZIPs. ZIPs also preserve links whose targets have moved.
+- Surround audio takes priority when requested. GIFs no longer offer surround sound.
+- Cancelling a direct image download stops it between network reads.
 
 ## [1.0.0] - 2026-12-14
 
