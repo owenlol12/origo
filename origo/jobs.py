@@ -305,7 +305,8 @@ def set_cover(job_id, src):
     """Keep a small copy of the artwork, or of a frame, for the page. Decoration only, so it may fail quietly."""
     dst = _covers / f"{job_id}.jpg"
     part = dst.with_suffix(".part.jpg")
-    if media.make_cover(src, part):
+    image = src.suffix[1:].lower() in fetch.IMAGE_EXTS
+    if (image and media.image_cover(src, part)) or media.make_cover(src, part):
         os.replace(part, dst)
         with LOCK:
             JOBS[job_id]["cover"] += 1  # the number changes so the page knows to load it again
@@ -493,7 +494,7 @@ def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
         tools.check()
         update(job_id, status="converting", progress=100 * i / len(found))
         try:
-            save_image(job_id, src, name, fmt_id, out_dir, tmp, i, media.probe(src))
+            save_image(job_id, src, name, fmt_id, out_dir, tmp, i)
         except media.MediaError as e:
             failed.append(str(e))
     if failed and len(failed) == len(found):
@@ -518,10 +519,14 @@ def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
         return run_document(job_id, src, fmt_id, out_dir, tmp)
     if kind == "pdf":
         return run_pages(job_id, src, fmt_id, out_dir, tmp)
-    probed = media.probe(src)
-    if ext not in fetch.APPLE_EXTS and not probed["video"] and not probed["audio"]:
+    if ext in fetch.APPLE_EXTS:
+        if ext in ("heic", "heif") and fmt_id == "heic":
+            return update(job_id, note="It's already in that format, so there was nothing to convert.")
+        return save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0)
+    probed = media.probe_image(src) if want == "image" else media.probe(src)
+    if not probed["video"] and (want == "image" or not probed["audio"]):
         raise media.MediaError("Origo can't read that file.")
-    if ext in ("heic", "heif") and fmt_id == "heic" or ext not in fetch.APPLE_EXTS and media.already(fmt_id, src, probed, opts):
+    if media.already(fmt_id, src, probed, opts):
         update(job_id, note="It's already in that format, so there was nothing to convert.")
     elif kind == "image" and want == "image":
         save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0, probed)
@@ -555,14 +560,15 @@ def run_pages(job_id, src, fmt_id, out_dir, tmp):
     """Save each page of a PDF as an image."""
     if fmt_id == "pdf-image":
         return update(job_id, note="It's already in that format, so there was nothing to convert.")
-    count = docs.pages(src)
+    pdf = docs.open_pdf(src)
+    count = pdf.pageCount()
     for i in range(count):
         tools.check()
         update(job_id, status="converting", progress=100 * i / count, note=f"{i + 1} of {count}" if count > 1 else "")
         page = tmp / f"page-{i}.png"
-        docs.page_image(src, i, page)
+        docs.page_image(pdf, i, page)
         name = src.stem + (f" - page {i + 1:0{len(str(count))}}" if count > 1 else "")
-        save_image(job_id, page, name, fmt_id, out_dir, tmp, i, media.probe(page))
+        save_image(job_id, page, name, fmt_id, out_dir, tmp, i)
     update(job_id, note="")
 
 
@@ -578,13 +584,19 @@ def run_join(job_id, sources, out_dir, tmp):
             parts.append(src)
         elif kind_of(src) == "image":
             part = tmp / f"part-{i}.pdf"
-            media.convert_image("pdf-image", readable(src, tmp, i), part)
+            image = readable(src, tmp, i)
+            media.convert_image("pdf-image", image, part)
+            if i == 0:
+                set_cover(job_id, image)
+            if image != src:
+                image.unlink()
             parts.append(part)
         else:
             raise media.MediaError(f"{src.name} isn't an image or a PDF.")
     out = tmp / "out.pdf"
     docs.join(parts, out)
-    set_cover(job_id, readable(sources[0], tmp, "cover") if kind_of(sources[0]) == "image" else sources[0])
+    if kind_of(sources[0]) == "pdf":
+        set_cover(job_id, sources[0])
     specs = pdf_specs(out)
     add_file(job_id, save_as(out, out_dir, safe_name(sources[0].stem), "pdf"), specs, "")
 
@@ -629,30 +641,43 @@ def readable(src, tmp, i):
     return png
 
 
-def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed):
+def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed=None):
     original, as_served = src, fmt_id == "original"
-    src = readable(src, tmp, i)
+    ext = FORMATS[fmt_id]["ext"] or original.suffix[1:].lower()
+    out = tmp / f"out-{i}.{ext}"
+    encoded = fmt_id == "jpg" and media.photo_jpeg(src, out)
+    if not encoded:
+        src = readable(src, tmp, i)
+    probed = probed or media.probe_image(src)
+    v = probed["video"] or {}
+    source_video = v
     if src != original:
-        probed = media.probe(src)
-        probed["video"]["codec_name"] = {"heif": "HEIC"}.get(ext := original.suffix[1:].lower(), ext.upper())
+        original_type = original.suffix[1:].upper()
+        source_video = {**v, "codec_name": "HEIC" if original_type == "HEIF" else original_type}
     if i == 0:
         set_cover(job_id, src)
-    ext, out = FORMATS[fmt_id]["ext"] or original.suffix[1:].lower(), tmp / f"out-{i}"
-    if as_served or (probed["video"] or {}).get("codec_name") == FORMATS[fmt_id].get("image"):
-        # Already the right format: keep the exact file. A download is moved, so it never takes space twice.
-        (os.rename if original.is_relative_to(tmp) else shutil.copyfile)(original, out)
-    else:
-        out = out.with_suffix(f".{ext}")
-        media.convert_image(fmt_id, src, out)
-    source = media.describe(probed, image=True) or ext.upper()
-    if as_served:
+    source = media.describe({**probed, "video": source_video}, image=True) or ext.upper()
+    if as_served or (source_video.get("codec_name") and source_video["codec_name"] == FORMATS[fmt_id].get("image")):
+        # Exact matches stay byte-for-byte identical, including original downloads.
+        if original.is_relative_to(tmp):
+            out = original
+        else:
+            shutil.copyfile(original, out)
         specs = source
-    elif fmt_id == "pdf-image":
-        specs = size(out.stat().st_size)
-    elif fmt_id == "heic":  # ffprobe sees only one of its tiles
-        specs = f"HEIC · {probed['video']['width']}×{probed['video']['height']}"
+    elif src != original and fmt_id == "png" and v.get("orientation") == 1:
+        # sips has already made the requested PNG. Rotated images still need their pixels turned.
+        out, specs = src, media.describe(probed, image=True)
     else:
-        specs = media.describe(media.probe(out), image=True) or ext.upper()
+        if not encoded:
+            media.convert_image(fmt_id, src, out)
+        if fmt_id == "pdf-image":
+            specs = pdf_specs(out)
+        else:
+            result = media.probe_image(out)
+            if not result["video"]:
+                raise media.MediaError("Couldn't read the converted image.")
+            specs = media.describe(result, image=True)
+    tools.check()
     add_file(job_id, save_as(out, out_dir, safe_name(name), ext), specs, source)
     for used in (src, original):  # a big gallery shouldn't be on the disk twice
         if used.is_relative_to(tmp):

@@ -76,7 +76,7 @@ def _has_pictures(path):
         return False
 
 
-def _open_pdf(path):
+def open_pdf(path):
     pdf = Quartz.PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(path)))
     if pdf is None:
         raise MediaError("Origo can't read that PDF. It may be damaged.")
@@ -86,14 +86,14 @@ def _open_pdf(path):
 
 
 def _pdf_text(path):
-    text = str(_open_pdf(path).string() or "")
+    text = str(open_pdf(path).string() or "")
     if not text.strip():
         raise MediaError("That PDF has no text in it, only pictures. Pick an image format instead.")
     return text
 
 
 def pages(path):
-    return _open_pdf(path).pageCount()
+    return open_pdf(path).pageCount()
 
 
 def _print(src, dst, on_progress):
@@ -139,10 +139,10 @@ def _print(src, dst, on_progress):
             raise MediaError("Something in that document is too big for its page.")
 
 
-def page_image(path, number, dst):
+def page_image(pdf, number, dst):
     """Save one page of a PDF as a PNG, on white."""
     with objc.autorelease_pool():
-        page = _open_pdf(path).pageAtIndex_(number)
+        page = pdf.pageAtIndex_(number)
         size = page.boundsForBox_(Quartz.kPDFDisplayBoxCropBox).size
         if page.rotation() % 180:
             size = Quartz.CGSizeMake(size.height, size.width)
@@ -166,7 +166,7 @@ def join(parts, dst):
     """Put several PDFs into one."""
     whole = Quartz.PDFDocument.alloc().init()
     for part in parts:
-        pdf = _open_pdf(part)
+        pdf = open_pdf(part)
         for i in range(pdf.pageCount()):
             whole.insertPage_atIndex_(pdf.pageAtIndex_(i), whole.pageCount())
     if not whole.writeToURL_(NSURL.fileURLWithPath_(str(dst))):

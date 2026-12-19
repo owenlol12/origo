@@ -19,6 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
 
+import Quartz
+from Foundation import NSURL
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 from origo import docs, fetch, jobs, media, tools, update  # noqa: E402
@@ -176,6 +179,38 @@ class Offline(unittest.TestCase):
         (self.web / "turned.jpg").write_bytes(jpg[:2] + b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + jpg[2:])
         v = media.probe(self.saved("turned.jpg", "png", local=True))["video"]
         self.assertEqual((v["width"], v["height"]), (48, 64))
+
+    def test_heic_reuses_only_upright_png(self):
+        source = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(self.web / "photo.jpg")), None)
+        for orientation, size in ((1, (64, 48)), (6, (48, 64))):
+            src = self.out / f"turned-{orientation}.heic"
+            dst = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(src)), "public.heic", 1, None)
+            Quartz.CGImageDestinationAddImageFromSource(dst, source, 0, {Quartz.kCGImagePropertyOrientation: orientation})
+            self.assertTrue(Quartz.CGImageDestinationFinalize(dst))
+            with unittest.mock.patch.object(media, "to_png", wraps=media.to_png) as encode:
+                job, (out,) = self.make(src, "png")
+            self.assertEqual(encode.call_count, int(orientation != 1))
+            self.assertIn("HEIC", job["files"][0]["source"])
+            v = media.probe(out)["video"]
+            self.assertEqual((v["width"], v["height"]), size)
+
+    def test_native_jpeg_matches_rgb_conversion_and_skips_alpha(self):
+        png, heic = self.out / "plain.png", self.out / "plain.heic"
+        ff("-f", "lavfi", "-i", "testsrc2=s=640x320", "-frames:v", "1", str(png))
+        media.apple_image(png, heic, "heic")
+        self.assertFalse(media.photo_jpeg(self.web / "clear.png", self.out / "alpha.jpg"))
+
+        def pixels(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt", "rgb24", "-f", "md5", "-"])
+
+        for src in (png, heic):
+            with self.subTest(src=src):
+                expected = self.out / "reference.jpg"
+                media.convert_image("jpg", jobs.readable(src, self.out, 0), expected)
+                with unittest.mock.patch.object(media, "convert_image", side_effect=AssertionError("unexpected fallback")):
+                    job, files = self.make(src, "jpg")
+                self.assertEqual(job["status"], "done", job["error"])
+                self.assertEqual(pixels(files[0]), pixels(expected))
 
     def test_gif_becomes_video(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=101x75:r=10:d=1", str(self.web / "loop.gif"))
@@ -386,9 +421,13 @@ class Offline(unittest.TestCase):
                 _, (text,) = self.make(path, "txt")
                 self.assertIn("春天 café", text.read_text())
                 self.assertEqual(text.read_text().count("wrap"), 400)
-        job, files = self.make(made["pdf"], "png")
+        with unittest.mock.patch.object(docs, "open_pdf", wraps=docs.open_pdf) as open_pdf:
+            job, files = self.make(made["pdf"], "png")
+        open_pdf.assert_called_once_with(made["pdf"])
         self.assertEqual(len(files), docs.pages(made["pdf"]))
         self.assertEqual(media.probe(files[0])["video"]["width"], 1700)  # 8.5 inches at 200 dpi
+        page = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(files[0]), "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        self.assertLess(min(page), 128)  # the rendered page includes text, not just a white background
         with zipfile.ZipFile(made["docx"], "a") as z:
             z.writestr("word/media/image1.png", "x")
         self.assertIn("pictures were left out", self.make(made["docx"], "pdf")[0]["note"])

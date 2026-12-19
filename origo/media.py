@@ -4,6 +4,10 @@ import re
 import shutil
 import subprocess
 
+import objc
+import Quartz
+from Foundation import NSURL
+
 from . import tools
 from .formats import FORMATS
 
@@ -306,6 +310,79 @@ def already(fmt_id, src, info, opts):
         same = a["codec_name"].startswith(f["audio"]) and depth == opts["depth"] and opts["rate"] in (0, int(a["sample_rate"]))
         return same and (a["channels"] <= 2 or bool(opts.get("surround")))
     return _audio_args(fmt_id, a, opts) == ["-c:a", "copy"]
+
+
+IMAGE_CODECS = {"public.jpeg": "mjpeg", "public.png": "png", "public.tiff": "tiff", "org.webmproject.webp": "webp",
+                "public.heic": "HEIC", "public.heif": "HEIC", "com.compuserve.gif": "gif", "com.microsoft.bmp": "bmp"}
+
+
+def probe_image(path):
+    """Read image headers in process. Keep ffprobe for types ImageIO doesn't recognise."""
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        codec = IMAGE_CODECS.get(Quartz.CGImageSourceGetType(src)) if src else None
+        if codec and Quartz.CGImageSourceGetCount(src):
+            props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
+            if props and props.get("PixelWidth") and props.get("PixelHeight"):
+                v = {"codec_name": codec, "width": int(props["PixelWidth"]), "height": int(props["PixelHeight"]),
+                     "orientation": int(props.get("Orientation", 1))}
+                return {"video": v, "audio": None, "format": {}}
+    return probe(path)
+
+
+def image_cover(path, dst):
+    """Read an embedded preview or downsample the first image without starting ffmpeg."""
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        if not src or not Quartz.CGImageSourceGetCount(src):
+            return False
+        options = {Quartz.kCGImageSourceCreateThumbnailFromImageIfAbsent: True,
+                   Quartz.kCGImageSourceCreateThumbnailWithTransform: True, Quartz.kCGImageSourceThumbnailMaxPixelSize: 320}
+        image = Quartz.CGImageSourceCreateThumbnailAtIndex(src, 0, options)
+        return bool(image) and _write_jpeg(image, dst, 0.85)
+
+
+def _write_jpeg(image, dst, quality):
+    out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(dst)), "public.jpeg", 1, None)
+    if not out:
+        return False
+    Quartz.CGImageDestinationAddImage(out, image, {Quartz.kCGImageDestinationLossyCompressionQuality: quality})
+    return Quartz.CGImageDestinationFinalize(out)
+
+
+def photo_jpeg(path, dst):
+    """Encode upright, opaque RGB photos directly. False asks the caller to use the general converter."""
+    if path.suffix.lower() not in (".png", ".heic", ".heif"):
+        return False
+    tools.check()
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        if not src or not Quartz.CGImageSourceGetCount(src):
+            return False
+        kind = IMAGE_CODECS.get(Quartz.CGImageSourceGetType(src))
+        props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
+        if (kind not in ("png", "HEIC") or not props or props.get("Orientation", 1) != 1
+                or props.get("ColorModel") != "RGB" or props.get("Depth") != 8 or props.get("HasAlpha")):
+            return False
+        image = Quartz.CGImageSourceCreateImageAtIndex(src, 0, {Quartz.kCGImageSourceShouldCacheImmediately: True})
+        if not image or Quartz.CGImageSourceGetStatusAtIndex(src, 0) != Quartz.kCGImageStatusComplete:
+            raise MediaError("Couldn't read that image.")
+        if Quartz.CGImageGetAlphaInfo(image) not in (
+                Quartz.kCGImageAlphaNone, Quartz.kCGImageAlphaNoneSkipLast, Quartz.kCGImageAlphaNoneSkipFirst):
+            return False
+        if kind == "HEIC":
+            # Force the same RGB conversion as a PNG intermediate, keeping the original colour space.
+            w, h = Quartz.CGImageGetWidth(image), Quartz.CGImageGetHeight(image)
+            space = Quartz.CGImageGetColorSpace(image)
+            ctx = Quartz.CGBitmapContextCreate(None, w, h, 8, 0, space, Quartz.kCGImageAlphaNoneSkipLast)
+            if not ctx:
+                return False
+            Quartz.CGContextDrawImage(ctx, ((0, 0), (w, h)), image)
+            image = Quartz.CGBitmapContextCreateImage(ctx)
+        tools.check()
+        return bool(image) and _write_jpeg(image, dst, 1.0)
 
 
 def to_png(src, dst, flatten=False, temporary=False):
