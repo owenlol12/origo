@@ -5,7 +5,7 @@ body:
   - type: textarea
     attributes:
       label: What happened?
-      description: Include the exact message Origo showed, and the link or kind of file. Don't post private links.
+      description: Include the steps, expected result and error message. Remove private links, cookies, usernames and file paths from text and screenshots.
     validations:
       required: true
   - type: input
@@ -15,12 +15,11 @@ body:
   - type: input
     attributes:
       label: Versions
-      description: From Settings in Origo, plus your macOS version.
+      description: Include your macOS version and the Origo version from Settings if the app opens.
     validations:
       required: true
   - type: checkboxes
     attributes:
       label: Before you send this
       options:
-        - label: I pressed Check now in Settings and tried again. Sites change often, and an update usually fixes it.
-          required: true
+        - label: For a download problem, I pressed Check now in Settings and tried again.

@@ -11,16 +11,23 @@ python3.15 -m venv .venv
 .venv/bin/python app.py
 ```
 
-To keep your own settings out of it, set `ORIGO_SETTINGS` to another file, such as `/tmp/origo/settings.json`.
+To test with a fresh history, run `ORIGO_SETTINGS="$(mktemp -d)/settings.json" .venv/bin/python app.py`.
 
-Run the tests and the linter. The tests are offline, make their own media, and take about two minutes:
+The offline tests generate their own media and take about two minutes. Install Node for the form tests
+and Gitleaks to check the checkout before sharing changes.
 
 ```bash
+brew install node gitleaks
 .venv/bin/python -m unittest discover tests
+node --test tests/test_ui.cjs
 .venv/bin/pip install ruff==0.17.7 && .venv/bin/ruff check .
+gitleaks git --pre-commit --staged --redact=100 .
 ```
 
-Build and install the real app:
+Node and Gitleaks are development tools. When updating a Python dependency, change the pin in
+`requirements.txt` and the matching resource and checksum in `Formula/origo.rb` together.
+
+To install a local build through Homebrew, run the installer from the project root.
 
 ```bash
 packaging/install.sh
@@ -34,6 +41,7 @@ packaging/install.sh
 | `ui/` | The page, which is built into one document. There's no server and no open port. |
 | `origo/mac.py` | The native parts: see-through window, toolbar, menus, Dock and notifications |
 | `origo/jobs.py` | The queue, the history and every kind of job |
+| `origo/storage.py` | Private, atomic settings and history files |
 | `origo/formats.py` | Every format and its choices |
 | `origo/fetch.py` | Downloading |
 | `origo/media.py` | Video, audio and images |
@@ -52,31 +60,42 @@ A new video, audio or image format usually only needs an entry in `formats.py` a
 - Small text must stay at 4.5:1 or better over pure black and pure white desktops.
 - Keep it clean and minimal.
 - Write plainly, in sentence case.
+- Use generated test data. Remove personal paths, cookies, private links and identifying metadata from examples and screenshots.
+- Review `git diff --cached` before committing. CI runs [Gitleaks](https://github.com/gitleaks/gitleaks) on Git history.
+  Use [private reporting](SECURITY.md) for security problems.
 
 ## Commits and pull requests
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), in lower case and the imperative:
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) with a lowercase type,
+an optional lowercase scope and an imperative summary.
 
 ```
 feat(audio): add Apple Lossless
 fix(zip): keep empty folders
+perf(images): reuse previews
 ```
 
 | Type | For | Version |
 |---|---|---|
 | `feat` | Something new for the user | Minor |
-| `fix` | A bug fix | Patch |
-| `docs`, `refactor`, `test`, `ci`, `build`, `chore` | Everything else | None by itself |
+| `fix`, `perf`, `revert` | A fix, performance improvement or compatible revert | Patch |
+| `docs`, `refactor`, `test`, `ci`, `build`, `style`, `chore` | Internal changes | None by itself |
 
-Add `!` before the colon, as in `feat!:`, if it breaks something people rely on, such as a saved setting. That makes it a major version.
+Use `!` before the colon for a breaking change, as in `feat!: replace the settings format`.
+Explain the migration in the body. A `BREAKING CHANGE:` footer also signals a major release.
 
-Keep a pull request to one change. It's squashed into one commit, so its title must follow the same format.
+Keep a pull request to one change. CI checks its title because it becomes the squash commit subject.
 If a user would notice the change, add a line under **Unreleased** in `CHANGELOG.md`.
 
 ## Release
 
-Versions follow [Semantic Versioning](https://semver.org). A released version never changes: fixes go in the next one.
+Origo uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for its supported workflows, settings,
+and output formats. The largest change since the last release determines the minimum bump. Never move a published tag.
+Only stable `major.minor.patch` versions ship through the formula.
 
-1. In `CHANGELOG.md`, move what's under **Unreleased** to a new `## [1.2.0] - 2027-01-31` section, and update the links at the bottom.
-2. Commit it on `main` as `docs(changelog): describe 1.2.0`.
-3. Run `packaging/release.sh 1.2.0`. It tests, tags, pushes, updates the formula and publishes the release.
+1. Fetch the tags and run `.venv/bin/python packaging/check_release.py` in a full checkout. Review the suggested version against the changes.
+2. Move the entries under **Unreleased** to a dated section such as `## [1.2.0] - 2027-01-31`. Update the comparison and release links.
+3. Run `.venv/bin/python packaging/check_release.py --release 1.2.0` with your chosen number. Both checks are read-only.
+4. Commit the notes as `docs(changelog): describe 1.2.0`. Wait for CI to pass on `main` and sign in with the GitHub CLI.
+5. From a clean, current `main`, run `packaging/release.sh 1.2.0` only when ready to publish. It tests, commits the app version,
+   pushes the commit and tag together, verifies the downloaded archive, updates the formula and publishes the GitHub release.
