@@ -31,6 +31,26 @@ file's full size on disk before the data arrives. Timed on whole downloads, as a
 
 Origo doesn't upload anything.
 
+## Additional measurements for 1.1.0
+
+These compare the first optimization pass below with the final changes on December 19, 2026.
+Each time is the median of three runs per version on the same M2 Max, alternating versions.
+
+| Workload | First pass | Updated |
+|---|---:|---:|
+| Six text PDF pages to JPEG at 200 dpi | 0.924 s | 0.183 s |
+| 1920 × 1080 RGB PNG to WebP | 0.220 s | 0.114 s |
+| Extract two minutes of 16-bit stereo FLAC from Matroska | 0.286 s | 0.181 s |
+| 3 seconds of 1280 × 720 video at 60 fps to a 360p GIF | 0.940 s | 0.833 s |
+| Write and verify a ZIP of 2,000 small text files | 0.140 s | 0.130 s |
+| Recognise an existing 10 MiB UTF-8 text file | 10.5 ms | 2.1 ms |
+
+The PDF pages, WebP, GIF and ZIP matched byte for byte. The decoded audio samples matched.
+The text check avoided writing a duplicate. The media fixtures used FFmpeg's test pattern and sine generator.
+
+With 200 finished image jobs and one active job, the combined JSON request and response for a queue refresh
+fell from 61,890 to 6,708 bytes, excluding thumbnails. The first refresh still sends the full list.
+
 ## Local benchmarks on December 17, 2026
 
 Each number is the median of three runs on the same 12-core M2 Max with FFmpeg 9.1.
