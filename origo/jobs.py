@@ -621,9 +621,22 @@ def trash(job_id, sources):
         busy = {p for i, j in JOBS.items() if i != job_id and j["status"] not in ENDED and j["request"]["local"]
                 for p in ([j["request"]["source"]] if isinstance(j["request"]["source"], str) else j["request"]["source"])}
         note = job["note"]
+        outputs = [Path(f["path"]) for f in job["files"]]
     if note:  # pictures left out of a document, a smaller source, and so on
         return update(job_id, note=f"{note} The original was kept.")
-    if any(str(p) in busy or not move_to_trash(p) for p in sources):
+    # Saving a zip inside its input folder is supported. Moving that folder would take the zip too.
+    if not all(p.is_file() for p in outputs):
+        return update(job_id, note="A saved file has moved. The originals were kept.")
+    for src in sources:
+        if str(src) in busy:
+            return update(job_id, note="The originals were kept because another job is using them.")
+        if src.is_dir():
+            # Comparing directory identities also covers aliases and case-insensitive volumes.
+            protected = [*outputs, *map(Path, busy)]
+            if any(parent.exists() and src.samefile(parent) for path in protected for parent in path.resolve().parents):
+                return update(job_id, note="The originals were kept because they contain a saved file or are still in use.")
+    tools.check()
+    if any(not move_to_trash(p) for p in sources):
         update(job_id, note="Some originals couldn't be moved to the Trash.")
 
 

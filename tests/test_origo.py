@@ -24,7 +24,7 @@ from Foundation import NSURL
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
-from origo import docs, fetch, jobs, media, tools, update  # noqa: E402
+from origo import archive, docs, fetch, jobs, media, tools, update  # noqa: E402
 from origo.formats import FORMATS, clean, order, selector  # noqa: E402
 
 
@@ -391,11 +391,34 @@ class Offline(unittest.TestCase):
             self.assertEqual({n: z.read(n) for n in z.namelist()}, {"Mix.txt": b"a", "Mix (2).txt": b"b"})
         self.assertEqual(path.name, "Archive.zip")
 
+    def test_zip_trial_compression_is_bounded(self):
+        path = self.out / "sample.txt"
+        for size in (4096, 128 * 1024, 8 * 1024 * 1024):
+            path.write_bytes(b"x" * size)
+            with unittest.mock.patch.object(archive.zlib, "compress", wraps=archive.zlib.compress) as compress:
+                self.assertTrue(archive._shrinks(path, size))
+            self.assertLessEqual(sum(len(c.args[0]) for c in compress.call_args_list), size // 8)
+
     def test_zipping_a_folder_into_itself(self):
         (self.out / "x.txt").write_text("x")
         _, (path,) = self.make(self.out, "zip")
         with zipfile.ZipFile(path) as z:
             self.assertEqual([n for n in z.namelist() if "origo" in n or n.endswith(".zip")], [])
+
+    def test_zip_inside_source_protects_output_and_keeps_broken_link(self):
+        folder = self.out / "project"
+        folder.mkdir()
+        (folder / "missing").symlink_to("moved.txt")
+        (folder / "data.txt").write_text("keep me")
+        self.out = folder / "exports"
+        self.out.mkdir()
+        with unittest.mock.patch.object(jobs, "move_to_trash") as trash:
+            job, (path,) = self.make(folder, "zip", trash=True)
+        trash.assert_not_called()
+        self.assertIn("kept", job["note"])
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual(z.read("project/missing"), b"moved.txt")
+            self.assertEqual(z.read("project/data.txt"), b"keep me")
 
     def test_text_encodings(self):
         chinese = "这是一个测试文件，用来检查编码。春天来了，花都开了。\r\n第二行。"
