@@ -2,6 +2,7 @@
 
 Run:  python3 -m unittest discover tests
 """
+import contextlib
 import functools
 import http.server
 import io
@@ -38,6 +39,11 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def copyfile(self, source, outputfile):
+        # Cancellation deliberately closes the connection mid-transfer.
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            super().copyfile(source, outputfile)
 
     def send_head(self):
         start = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
@@ -303,8 +309,8 @@ class Offline(unittest.TestCase):
     def test_cancel_stops_at_once_and_keeps_only_what_can_continue(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
         jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})
-        while not (jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"]):
-            time.sleep(0.05)
+        self.wait_until(lambda: jobs.public_jobs()[jid]["status"] == "converting" and jobs.public_jobs()[jid]["progress"],
+                        timeout=60)
         waiting = [jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {}) for _ in range(4)]
         for j in [jid, *waiting]:
             jobs.cancel(j)
@@ -683,8 +689,9 @@ class Offline(unittest.TestCase):
             jobs.clear([done, again])
             self.assertEqual((jobs.JOBS, list((here / "covers").iterdir()), kept.is_file()), ({}, [], True))
 
-    def wait_until(self, ready):
-        for _ in range(300):
+    def wait_until(self, ready, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if ready():
                 return
             time.sleep(0.05)
