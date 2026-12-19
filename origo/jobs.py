@@ -452,14 +452,19 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
     update(job_id, status="converting", progress=0, speed="", left=0)
 
     def go():
-        media.convert(fmt_id, src, out, probed, opts, tags, on_progress=lambda p: update(job_id, progress=p))
+        return media.convert(fmt_id, src, out, probed, opts, tags, on_progress=lambda p: update(job_id, progress=p))
+
     if f["kind"] == "video" and probed["video"] and not media.copies_video(fmt_id, probed["video"], want):
-        with ENCODER:
-            go()
+        while not ENCODER.acquire(timeout=0.1):
+            tools.check()
+        try:
+            result = go()
+        finally:
+            ENCODER.release()
     else:
-        go()
+        result = go()
     tools.check()
-    specs = media.describe(media.probe(out))
+    specs = media.describe(result)
     if f["kind"] == "audio":
         source = media.describe({**probed, "video": None})
     else:

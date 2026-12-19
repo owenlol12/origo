@@ -220,6 +220,26 @@ class Offline(unittest.TestCase):
         a, b = self.saved("clip.mp4", "wav"), self.saved("clip.mp4", "wav")
         self.assertEqual((a.name, b.name), ("clip.wav", "clip (2).wav"))
 
+    def test_partial_media_is_not_saved_or_trashed(self):
+        broken = self.out / "cut.mp4"
+        ff("-i", str(self.web / "clip.mp4"), "-c", "copy", "-movflags", "+faststart", str(broken))
+        with broken.open("r+b") as stream:
+            stream.truncate(broken.stat().st_size // 2)
+        with unittest.mock.patch.object(jobs, "move_to_trash") as trash:
+            job, files = self.make(broken, "wav", trash=True)
+        self.assertEqual((job["status"], files), ("error", []))
+        trash.assert_not_called()
+
+    def test_output_checks_only_mapped_streams(self):
+        source = {"format": {"duration": 10}, "audio": {"duration": 4}, "video": {"duration": 10}}
+        result = {"format": {"duration": 4}, "audio": {"duration": 4}, "video": None}
+        media._check_result("wav", source, result)
+        result["audio"]["duration"] = 2
+        with self.assertRaisesRegex(media.MediaError, "ended early"):
+            media._check_result("wav", source, result)
+        with self.assertRaisesRegex(media.MediaError, "no readable video"):
+            media._check_result("mp4-h264", source, result)
+
     def test_direct_image_stops_between_reads(self):
         started, release = threading.Event(), threading.Event()
 
@@ -395,6 +415,22 @@ class Offline(unittest.TestCase):
         for fmt, codec in (("webm", "vp9"), ("gif", "gif")):
             info = media.probe(self.saved("clip.mp4", fmt, local=True))
             self.assertEqual((info["video"]["codec_name"], bool(info["audio"])), (codec, fmt == "webm"))
+
+    def test_surround_video_to_gif_offers_no_sound(self):
+        job, (out,) = self.make(self.web / "surround.mp4", "gif")
+        self.assertEqual(job["offers"], [])
+        self.assertIsNone(media.probe(out)["audio"])
+
+    def test_matching_prores_and_pcm_are_kept(self):
+        path = self.saved("clip.mp4", "mov-prores", local=True)
+        job, files = self.make(path, "mov-prores")
+        self.assertIn("already", job["note"])
+        self.assertEqual(files, [])
+        info = media.probe(path)
+        self.assertFalse(media.copies_video("mov-prores", {**info["video"], "profile": "HQ"}))
+        self.assertFalse(media.copies_video("mov-prores", info["video"], 100))
+        info["audio"]["codec_name"] = "aac"
+        self.assertFalse(media.already("mov-prores", path, info, {}))
 
     def test_converting_to_the_same_format_makes_no_copy(self):
         for name, fmt in (("clip.mp4", "mp4-h264"), ("photo.jpg", "jpg"), ("clear.png", "png")):
