@@ -774,24 +774,36 @@ class Offline(unittest.TestCase):
         calls, state = [], dict(update.state)
 
         def brew(*args, timeout=0):
-            if args[0] == "outdated" and args[-1] != "--json=v2":
-                raise update.UpdateError("Homebrew fails here when a named formula is outdated")
+            if args[0] == "info":
+                self.assertEqual(args[1:], ("--formula", "--json=v2", "yt-dlp"))
             calls.append(args[0])
             if args[0] == "upgrade":
                 self.assertFalse(jobs.THREADS or jobs.READY.is_set())
             return {"list": "yt-dlp 1\norigo 1.0.0\n", "--repository": "/nowhere",
-                    "outdated": '{"formulae": [{"name": "yt-dlp", "current_version": "2"}]}'}.get(args[0], "")
+                    "info": json.dumps({"formulae": [{"name": "yt-dlp", "full_name": "yt-dlp", "outdated": True,
+                                                      "pinned": False, "versions": {"stable": "2"}, "revision": 0}]})}.get(args[0], "")
         with unittest.mock.patch.object(update, "brew", brew), unittest.mock.patch.dict(jobs.THREADS, {"busy": 0}):
             t = threading.Thread(target=update.check, args=(True,))
             t.start()
             self.wait_until(lambda: update.state["status"] == "updating")
             self.assertNotIn("upgrade", calls)
-            jobs.THREADS.clear()
+            with jobs.FINISHED:
+                jobs.THREADS.clear()
+                jobs.FINISHED.notify_all()
             t.join(5)
         self.assertEqual((update.state["status"], update.state["text"], jobs.READY.is_set()),
                          ("idle", "The downloaders are up to date.", True))
         self.assertIn("upgrade", calls)
         update.state.update(state)
+
+    def test_updater_checks_the_published_tap_and_respects_pins(self):
+        app_info = dict(name="origo", full_name=update.ORIGO, outdated=True, pinned=False, versions={"stable": "1.1.0"}, revision=0)
+        data = {"formulae": [app_info, {**app_info, "full_name": "local/origo/origo"},
+                             {**app_info, "name": "yt-dlp", "full_name": "yt-dlp", "pinned": True}]}
+        with unittest.mock.patch.object(update, "brew", return_value=json.dumps(data)) as brew:
+            self.assertEqual(update.outdated([]), [])
+            self.assertEqual(update.outdated(["origo", "yt-dlp"]), [{"name": "origo", "version": "1.1.0"}])
+            brew.assert_called_once_with("info", "--formula", "--json=v2", update.ORIGO, "yt-dlp")
 
     def test_only_finished_unchanged_queue_rows_are_cached(self):
         row = {"status": "done", "offers": [], "files": [{"name": "song", "path": "/private", "item": "hidden"}],

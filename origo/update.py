@@ -55,10 +55,17 @@ def installed():
 
 
 def outdated(names):
-    """New versions for these names. Homebrew is asked about everything, because given names it fails if any are outdated."""
-    data = json.loads(brew("outdated", "--formula", "--json=v2"))
-    wanted = {ORIGO if n == "origo" else n for n in names}
-    return [{"name": f["name"].split("/")[-1], "version": f["current_version"]} for f in data["formulae"] if f["name"] in wanted]
+    """Ask only about our installed formulae. Named 'brew outdated' returns a failure when updates exist."""
+    wanted = [ORIGO if name == "origo" else name for name in names]
+    if not wanted:
+        return []
+    data = json.loads(brew("info", "--formula", "--json=v2", *wanted))
+    updates = []
+    for f in data["formulae"]:
+        if f["full_name"] in wanted and f["outdated"] and not f["pinned"]:
+            revision = f"_{f['revision']}" if f["revision"] else ""
+            updates.append({"name": f["name"], "version": f["versions"]["stable"] + revision})
+    return updates
 
 
 def check(install):
@@ -78,7 +85,7 @@ def check(install):
         if new and install:
             _install(new)
         state.update(status="idle", text=_summary(), checked=time.time())
-    except (UpdateError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+    except (UpdateError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         state.update(status="error", text=f"Couldn't update. {e}"[:300])
     finally:
         jobs.READY.set()
@@ -88,8 +95,7 @@ def check(install):
 def _install(new):
     names = [n["name"] for n in new]
     state.update(status="updating", text="Waiting for the current jobs to finish…")
-    while not jobs.pause_if_idle():
-        time.sleep(2)
+    jobs.pause_when_idle()
     state.update(text=f"Installing {_list(new)}…")
     brew("upgrade", "--formula", *(ORIGO if n == "origo" else n for n in names))
     tools = [n for n in names if n != "origo"]
