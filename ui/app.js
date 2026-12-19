@@ -287,19 +287,29 @@ async function clearFinished() {
 $('#undo').onclick = () => { clearTimeout(clearTimer); clearing = []; $('#toast').hidden = true; started = false; poll(); };
 
 const covers = new Map(); // job id -> { v, src }
-const shown = new Map(); // job id -> { el, html, status }
-let timer, started = false;
+const shown = new Map(); // job id -> { el, html, status, stable }
+let timer, started = false, polling = false, refresh = false;
 async function poll() {
   clearTimeout(timer);
+  if (polling) { refresh = true; return; }
+  polling = true;
   let again = true;
   try {
-    const jobs = await api().jobs(), removed = new Set(clearing);
+    const known = [...shown].filter(([, r]) => r.stable).map(([id]) => id);
+    const jobs = await api().jobs(known), removed = new Set(clearing);
     const all = jobs.filter(([id]) => !removed.has(id)), ids = new Set(all.map(([id]) => id));
     for (const [id, { el }] of shown) if (!ids.has(id)) { el.remove(); shown.delete(id); covers.delete(id); }
     $('#empty').hidden = all.length > 0; $('#search').hidden = all.length < 6;
     if (all.length < 6) $('#search').value = '';
+    // Bound each bridge message while avoiding a round trip per thumbnail on launch.
+    const missing = all.filter(([id, j]) => j?.cover && covers.get(id)?.v !== j.cover);
+    for (let i = 0; i < missing.length; i += 24) {
+      const batch = missing.slice(i, i + 24);
+      const images = await api().covers(batch.map(([id]) => id));
+      for (const [id, j] of batch) if (images[id]) covers.set(id, { v: j.cover, src: images[id] });
+    }
     for (const [id, j] of all) {
-      if (j.cover && covers.get(id)?.v !== j.cover) covers.set(id, { v: j.cover, src: await api().cover(id) });
+      if (!j) continue;
       let was = shown.get(id);
       if (!was) {
         was = { el: document.createElement('li'), status: j.status };
@@ -309,12 +319,14 @@ async function poll() {
       if (html !== was.html) was.el.innerHTML = was.html = html; // leave unchanged rows alone, so focus stays put
       if (started && was.status !== j.status && ended(j)) $('#status').textContent = `${j.title || 'Download'}: ${states[j.status]}`;
       was.status = j.status;
+      was.stable = (j.status === 'done' || j.status === 'error') && !j.offers.length;
     }
     search();
-    again = all.some(([, j]) => !ended(j));
+    again = all.some(([, j]) => j && !ended(j));
     started = true;
   } catch (err) { fail(err); }
-  clearTimeout(timer);
+  polling = false;
+  if (refresh) { refresh = false; return poll(); }
   if (again) timer = setTimeout(poll, document.hidden ? 3000 : 700); // slower while the window is covered
 }
 addEventListener('visibilitychange', () => { if (!document.hidden && started) poll(); });

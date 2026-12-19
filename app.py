@@ -86,8 +86,10 @@ def check_folder(path):
 def parse_links(text):
     """Split pasted text into links, in order, without repeats. Returns (links, rejected)."""
     words = list(dict.fromkeys((text or "").split()))
-    good = [w for w in words if re.match(r"https?://[^/\s]+", w)]
-    return good, [w for w in words if w not in good]
+    good, bad = [], []
+    for word in words:
+        (good if re.match(r"https?://[^/\s]+", word) else bad).append(word)
+    return good, bad
 
 
 def start_downloads(data):
@@ -152,12 +154,17 @@ class Api:
         files, self._waiting = as_files(self._waiting), None
         return {"formats": public(), "settings": load_settings(), "files": files, "home": str(Path.home())}
 
-    def jobs(self):
-        return list(jobs.public_jobs().items())  # a list, because the page doesn't get a dict's order
+    def jobs(self, known=()):
+        return list(jobs.public_jobs(known).items())  # a list, because the page doesn't get a dict's order
 
-    def cover(self, job_id):
-        path = jobs.cover_path(job_id)
-        return "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode() if path else ""
+    def covers(self, ids):
+        images = {}
+        for job_id in ids:
+            path = jobs.cover_path(job_id)
+            if path:
+                with contextlib.suppress(FileNotFoundError):  # a simultaneous Clear Finished
+                    images[job_id] = "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode()
+        return images
 
     def download(self, data):
         return start_downloads(data)

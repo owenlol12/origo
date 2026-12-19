@@ -320,12 +320,19 @@ def cover_path(job_id):
     return path if known and path.is_file() else None
 
 
-def public_jobs():
-    """Jobs without full paths, for the page."""
+def public_jobs(known=()):
+    """Keep the queue order but send only an ID for finished rows the page already has."""
+    known = set(known)
     with LOCK:
-        return {jid: {**{k: v for k, v in j.items() if k != "request"},
-                      "files": [{k: v for k, v in f.items() if k not in ("path", "item")} for f in j["files"]]}
-                for jid, j in JOBS.items()}
+        result = {}
+        for jid, job in JOBS.items():
+            if jid in known and job["status"] in ("done", "error") and not job["offers"]:
+                result[jid] = None
+                continue
+            public = {k: v for k, v in job.items() if k != "request"}
+            public["files"] = [{k: v for k, v in f.items() if k not in ("path", "item")} for f in job["files"]]
+            result[jid] = public
+        return result
 
 
 def file_path(job_id, index):

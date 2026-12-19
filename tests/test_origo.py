@@ -793,6 +793,19 @@ class Offline(unittest.TestCase):
         self.assertIn("upgrade", calls)
         update.state.update(state)
 
+    def test_only_finished_unchanged_queue_rows_are_cached(self):
+        row = {"status": "done", "offers": [], "files": [{"name": "song", "path": "/private", "item": "hidden"}],
+               "request": {"source": "private"}}
+        rows = {"a": row, "b": {**row, "status": "converting"}, "c": {**row, "offers": [{"id": "all"}]}}
+        with unittest.mock.patch.object(jobs, "JOBS", rows):
+            api = app.Api()
+            self.assertEqual(api.jobs()[0][1]["files"], [{"name": "song"}])
+            known = dict(api.jobs(["a", "b", "c", "gone"]))
+            self.assertEqual(list(known), list(rows))
+            self.assertIsNone(known["a"])
+            self.assertEqual(known["b"]["status"], "converting")
+            self.assertTrue(known["c"]["offers"])
+
     def test_names(self):
         self.assertEqual(jobs.safe_name("AC/DC: Live\n"), "AC-DC- Live")
         self.assertEqual(jobs.safe_name("../../etc"), "-..-etc")

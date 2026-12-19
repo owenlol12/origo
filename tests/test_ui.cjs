@@ -13,7 +13,7 @@ function form() {
   }
   const api = { convert: async (data) => requests.push(JSON.parse(JSON.stringify(data))), jobs: async () => [] };
   const context = vm.createContext({
-    window: {}, document: { querySelector: node, querySelectorAll: () => [] },
+    window: {}, document: { querySelector: node, querySelectorAll: () => [], createElement: () => ({ remove() {} }) },
     addEventListener() {}, setTimeout() {}, clearTimeout() {},
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8'), context);
@@ -30,8 +30,36 @@ function form() {
     await node('#f').onsubmit({ preventDefault() {} });
     return requests.at(-1);
   };
-  return { node, submit };
+  return { node, submit, api, run: (code) => vm.runInContext(code, context) };
 }
+
+test('finished rows stay put, covers are batched and cleared rows disappear', async () => {
+  const { node, api, run } = form(), batches = [], requests = [];
+  node('#jobs').prepend = () => {};
+  const rows = Array.from({ length: 50 }, (_, i) => [String(i), {
+    status: 'done', files: [], title: 'Image', label: ['PNG'], url: '', offers: [], cover: 1,
+  }]);
+  api.jobs = async (known) => {
+    requests.push([...known]);
+    return rows.map(([id, j]) => [id, known.includes(id) ? null : j]);
+  };
+  api.covers = async (ids) => {
+    batches.push(ids.length);
+    return Object.fromEntries(ids.map((id) => [id, 'data:image/jpeg;base64,AA==']));
+  };
+  await run('poll()');
+  assert.deepEqual(batches, [24, 24, 2]);
+  assert.equal(run('shown.size'), 50);
+  const first = run("shown.get('0').el");
+  rows.pop();
+  await run('poll()');
+  assert.equal(requests[1].length, 50);
+  assert.equal(run('shown.size'), 49);
+  assert.equal(run("shown.get('0').el"), first);
+  assert.equal(run('covers.size'), 49);
+  assert.deepEqual(batches, [24, 24, 2]);
+  assert.equal(node('#msg').textContent, '');
+});
 
 test('one archive per item survives a format refresh and reaches Python', async () => {
   const { node, submit } = form();
