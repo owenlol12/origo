@@ -667,6 +667,40 @@ class Offline(unittest.TestCase):
         self.assertNotRegex(html, r'(src|href)="(?!\$|data:)|fetch\(|localhost')
         self.assertIn("pywebviewready", html)
 
+    def test_private_link_stays_out_of_the_page_and_exported_comment(self):
+        name = "clip.mp4?signature=sample#position"
+        with unittest.mock.patch.object(jobs, "JOBS", {}):
+            job = self.grab(name, "mp4-h264")
+            self.assertEqual(job["status"], "done", job["error"])
+            self.assertEqual(job["url"], self.base + "clip.mp4")
+            self.assertNotIn("signature", json.dumps(job))
+            self.assertEqual(next(iter(jobs.JOBS.values()))["request"]["source"], self.base + name)
+            output = self.out / job["files"][0]["name"]
+            self.assertEqual(media.probe(output)["format"]["tags"]["comment"], job["url"])
+
+    def test_display_links_and_errors_omit_private_parameters(self):
+        link = "https://user@example.org:8443/file?a=sample#secret"
+        self.assertEqual(fetch.public_link(link), "https://example.org:8443/file")
+        self.assertEqual(fetch.friendly(["ERROR: failed " + link]), "failed https://example.org:8443/file")
+        watch = "https://www.youtube.com/watch?v=abcdefghijk"
+        self.assertEqual(fetch.public_link(watch + "&list=sample"), watch)
+        self.assertEqual(fetch.public_link("https://[invalid"), "")
+
+    def test_state_files_are_private_and_failed_writes_leave_no_parts(self):
+        settings = self.out / "support" / "settings.json"
+        with unittest.mock.patch.object(app, "SETTINGS_FILE", settings):
+            app.save_settings({"notify": False})
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            settings.chmod(0o644)
+            self.assertFalse(app.load_settings()["notify"])
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(TypeError):
+                app.save_settings({"choices": {"bad": object()}})
+            self.assertEqual(list(settings.parent.iterdir()), [settings])
+            self.assertFalse(app.load_settings()["notify"])
+        with jobs.workspace(self.out, keep="abc-0") as folder:
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
     def test_history_comes_back_and_can_be_retried_and_cleared(self):
         here = self.out / "support"
         with unittest.mock.patch.multiple(jobs, JOBS={}, _history=None, _covers=jobs._covers):
@@ -675,7 +709,13 @@ class Offline(unittest.TestCase):
             self.assertTrue(self.grab("clip.mp4", "mp4-h265")["cover"])
             self.assertEqual(self.grab("silent.mp4", "wav", local=True)["status"], "error")
             self.wait_until(lambda: len(json.loads((here / "history.json").read_text())) == 2)
+            self.assertEqual((here / "history.json").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((here / "covers").stat().st_mode & 0o777, 0o700)
             saved = list(jobs.public_jobs().items())
+            legacy = json.loads((here / "history.json").read_text())
+            legacy[saved[0][0]]["url"] += "?private=example"
+            (here / "history.json").write_text(json.dumps(legacy))
+            (here / "covers" / "unrelated.jpg").touch()
             jobs.JOBS.clear()
             jobs.open_history(here)  # as the next launch does
             self.assertEqual(list(jobs.public_jobs().items()), saved)
@@ -687,7 +727,7 @@ class Offline(unittest.TestCase):
             self.assertNotIn(failed, jobs.JOBS)
             kept = jobs.file_path(done, 0)
             jobs.clear([done, again])
-            self.assertEqual((jobs.JOBS, list((here / "covers").iterdir()), kept.is_file()), ({}, [], True))
+            self.assertEqual((jobs.JOBS, [p.name for p in (here / "covers").iterdir()], kept.is_file()), ({}, ["unrelated.jpg"], True))
 
     def wait_until(self, ready, timeout=15):
         deadline = time.monotonic() + timeout

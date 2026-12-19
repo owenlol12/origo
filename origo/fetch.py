@@ -5,9 +5,9 @@ import re
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
-from . import tools
+from . import __version__, tools
 from .formats import FORMATS, order, selector
 from .media import MediaError
 
@@ -29,6 +29,23 @@ def _cookies(browser):
     return ["--cookies-from-browser", browser] if browser in BROWSERS else []
 
 
+def public_link(url):
+    """Strip credentials, fragments and signed queries from display URLs and exported tags."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return ""
+        query = ""
+        # A YouTube watch link needs its public video ID to identify the clip.
+        if parts.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"} and parts.path == "/watch":
+            video = parse_qs(parts.query).get("v", [""])[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
+                query = f"v={video}"
+        return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, query, ""))
+    except ValueError:
+        return ""
+
+
 def _is_image(path):
     return path.suffix[1:].lower() in IMAGE_EXTS
 
@@ -48,6 +65,7 @@ def friendly(lines, fmt_id=None, browser=None):
         return "Can't reach that site. Check the link and your connection."
     if LOGIN_RE.search(text) and not browser:
         return "This site wants a login. Turn on “Use my login from” and try again."
+    text = re.sub(r"https?://\S+", lambda m: public_link(m[0]), text, flags=re.I)
     return text[:300] or "Couldn't download that link."
 
 
@@ -143,7 +161,8 @@ def direct_image(url, tmp):
     """Download a link that points straight at an image. Returns None if it isn't one."""
     tools.check()
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Origo/1.0"}), timeout=30) as r:
+        request = urllib.request.Request(url, headers={"User-Agent": f"Origo/{__version__}"})
+        with urllib.request.urlopen(request, timeout=30) as r:
             ext = IMAGE_TYPES.get(r.headers.get_content_type())
             if not ext:
                 return None

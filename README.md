@@ -50,7 +50,8 @@ Homebrew builds the app on your Mac, which takes about a minute. The full name o
 - Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
 - Origo never overwrites a file. It adds (2), (3) and so on.
 - Try again resumes audio and video downloads when the site supports it. Playlist retries skip files already saved.
-  Unfinished parts are hidden in the save folder and go away on success, when cleared, or after a week.
+  Unfinished parts are hidden in the save folder. Origo removes them on success or when cleared.
+  It also checks for parts older than a week the first time it uses that folder each session.
 - **Move originals to the Trash** starts off. If you turn it on, Origo keeps the original when a conversion fails
   or when moving a folder would also move the new ZIP.
 - Downloads run as fast as your connection allows. [Speed](docs/speed.md) shows the measurements.
@@ -70,10 +71,17 @@ You can turn that off in Settings and press **Check now** when you want to.
 
 ## Privacy
 
-Origo has no accounts, no tracking and no server. It only contacts the sites you paste, and Homebrew for updates.
+Origo has no accounts, tracking or server. Downloads contact sites and their media hosts. Updates use Homebrew.
 If you choose **Use my login from**, the downloaders read that browser's cookies to sign in to the site in your link. It's off by default.
 
-Settings and the list of saved files are in `~/Library/Application Support/Origo`.
+Origo saves settings, previews and up to 200 finished jobs in `~/Library/Application Support/Origo`.
+The history includes full file paths and original links so you can retry jobs. These files are private to your
+Mac account and stored in plain text. Unfinished downloads can also contain links and metadata in the save folder.
+Use **Clear Finished** and let the undo period expire to remove those entries and their unfinished parts. Saved files stay in place.
+
+Downloaded audio and video can include a source link in their metadata. Origo removes login details, fragments and
+query parameters from that link, except the video ID on YouTube watch pages. The host and path remain visible.
+Check metadata before sharing files, especially originals and conversions that keep existing tags.
 
 ## Use it fairly
 

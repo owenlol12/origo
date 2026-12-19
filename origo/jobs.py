@@ -1,6 +1,5 @@
 """The queue: one job per link or file."""
 import contextlib
-import json
 import os
 import re
 import shutil
@@ -14,7 +13,7 @@ from pathlib import Path
 
 from Foundation import NSURL, NSFileManager
 
-from . import archive, docs, fetch, media, tools
+from . import archive, docs, fetch, media, storage, tools
 from .formats import FORMATS, has_surround, label
 
 JOBS = {}
@@ -68,7 +67,7 @@ def workspace(out_dir, keep=None):
     """
     if keep:
         path = Path(out_dir) / f".origo-part-{keep}"
-        path.mkdir(exist_ok=True)
+        storage.private_folder(path)
     else:
         path = Path(tempfile.mkdtemp(prefix=f".origo-{os.getpid()}-", dir=out_dir))
     saved = False
@@ -154,7 +153,8 @@ def submit(source, fmt_id, out_dir, opts, everything=False, browser=None, work=N
     title = "" if not local else source.name if isinstance(source, Path) else f"{len(source)} items"
     with LOCK:
         JOBS[job_id] = {
-            "url": "" if local else source, "title": title, "kind": FORMATS[fmt_id]["kind"], "label": label(fmt_id, opts),
+            "url": "" if local else fetch.public_link(source), "title": title,
+            "kind": FORMATS[fmt_id]["kind"], "label": label(fmt_id, opts),
             "status": "queued", "progress": 0, "speed": "", "left": 0, "cover": 0,
             "files": saved or [], "error": "", "note": "", "offers": [],
             "request": {"source": [str(p) for p in source] if isinstance(source, list) else str(source), "local": local,
@@ -229,17 +229,20 @@ def open_history(folder):
     """Bring back the finished jobs of earlier launches, and keep new ones in this folder."""
     global _history, _covers
     _history, _covers = Path(folder) / "history.json", Path(folder) / "covers"
-    _covers.mkdir(parents=True, exist_ok=True)
+    _history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    storage.private_folder(_covers)
     try:
-        old = json.loads(_history.read_text())
+        old = storage.read_json(_history)
         JOBS.update({i: j for i, j in old.items() if j["status"] in ENDED and j["request"]})
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass  # none yet, or unreadable: start fresh
     for i, job in JOBS.items():
+        if job.get("url"):
+            job["url"] = fetch.public_link(job["url"])
         if not (_covers / f"{i}.jpg").is_file():
             job["cover"] = 0
     for cover in _covers.glob("*.jpg"):
-        if cover.stem not in JOBS:
+        if re.fullmatch(r"[0-9a-f]{8}(?:\.part)?", cover.stem) and cover.stem not in JOBS:
             cover.unlink()
 
 
@@ -248,9 +251,7 @@ def save_history():
         return
     with LOCK:
         ended = [(i, j) for i, j in JOBS.items() if j["status"] in ENDED][-HISTORY_LIMIT:]
-        part = _history.with_suffix(".part")
-        part.write_text(json.dumps(dict(ended)))
-        os.replace(part, _history)
+        storage.write_json(_history, dict(ended))
 
 
 # ---------- stopping ----------
@@ -436,7 +437,7 @@ def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
     src, info = fetch.stream(url, fmt_id, tmp, opts, browser, on_progress=progress,
                              on_title=lambda t: update(job_id, title=t), on_cover=lambda p: set_cover(job_id, p))
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
-            "date": info.get("upload_date"), "comment": info.get("webpage_url") or url}
+            "date": info.get("upload_date"), "comment": fetch.public_link(info.get("webpage_url") or url)}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
     note = finish(job_id, src, media.probe(src), info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
     count = info.get("playlist_count") or 0

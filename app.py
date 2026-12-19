@@ -19,7 +19,7 @@ from pathlib import Path
 import webview
 from webview.dom import DOMEventHandler
 
-from origo import jobs, mac, update
+from origo import jobs, mac, storage, update
 from origo.fetch import BROWSERS
 from origo.formats import FORMATS, clean, public
 
@@ -39,7 +39,7 @@ def load_settings():
     s = {"outDir": str(DEFAULT_OUT), "askEachTime": False, "browser": "", "choices": {}, "appearance": "system",
          "notify": True, "autoUpdate": True, "updateChecked": 0}
     with contextlib.suppress(OSError, ValueError):  # none yet, or unreadable
-        s.update(json.loads(SETTINGS_FILE.read_text()))
+        s.update(storage.read_json(SETTINGS_FILE))
     return s
 
 
@@ -63,10 +63,7 @@ def _save_settings(change):
         s["browser"] = change["browser"] if change["browser"] in BROWSERS else ""
     if isinstance(change.get("choices"), dict):
         s["choices"] = change["choices"]
-    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    part = SETTINGS_FILE.with_suffix(".part")
-    part.write_text(json.dumps(s, indent=2))
-    os.replace(part, SETTINGS_FILE)
+    storage.write_json(SETTINGS_FILE, s, indent=2)
     return s
 
 

@@ -25,6 +25,11 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Surround audio takes priority when requested. GIFs no longer offer surround sound.
 - Cancelling a direct image download stops it between network reads.
 
+### Security
+
+- Settings, history, previews and unfinished downloads use owner-only permissions on supported filesystems.
+- Source links in the queue and new audio and video comments omit login details, fragments and private query parameters.
+
 ## [1.0.0] - 2026-12-14
 
 The first public version.
