@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
 ### Added
 
 - Try again resumes supported audio and video downloads. Playlist retries skip items already saved, even after a reorder.
@@ -15,6 +17,10 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Origo uses macOS to read photo details and previews, and converts common photos with fewer temporary files.
 - GIF encoding uses less memory. Matching ProRes 422 Standard videos can skip re-encoding.
 - ZIP uses level 6 and samples smaller portions of files before deciding whether to compress them.
+- PDF pages export directly to JPEG. Upright 8-bit RGB PNGs can go straight to WebP.
+- GIFs skip extra frames before scaling. Compatible FLAC and PCM audio streams avoid re-encoding.
+- Large queues load previews in batches and skip unchanged finished rows during progress updates.
+- Origo checks for updates only for itself and its installed downloaders. Updates respect Homebrew pins.
 
 ### Fixed
 
@@ -45,5 +51,6 @@ The first public version.
 - A see-through native window, equally so in light and dark.
 - Updates for Origo and its downloaders, through Homebrew.
 
-[Unreleased]: https://github.com/owenlol12/origo/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/owenlol12/origo/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/owenlol12/origo/releases/tag/v1.1.0
 [1.0.0]: https://github.com/owenlol12/origo/releases/tag/v1.0.0
