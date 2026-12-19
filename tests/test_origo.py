@@ -4,6 +4,7 @@ Run:  python3 -m unittest discover tests
 """
 import functools
 import http.server
+import io
 import json
 import re
 import subprocess
@@ -14,6 +15,8 @@ import time
 import unittest
 import unittest.mock
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -217,6 +220,31 @@ class Offline(unittest.TestCase):
         a, b = self.saved("clip.mp4", "wav"), self.saved("clip.mp4", "wav")
         self.assertEqual((a.name, b.name), ("clip.wav", "clip (2).wav"))
 
+    def test_direct_image_stops_between_reads(self):
+        started, release = threading.Event(), threading.Event()
+
+        class Response(io.BytesIO):
+            headers = Message()
+            headers["Content-Type"] = "image/jpeg"
+            reads = 0
+
+            def read1(self, n):
+                self.reads += 1
+                started.set()
+                release.wait(3)
+                return super().read1(n)
+
+        response = Response(b"x" * 1_000_000)
+        with unittest.mock.patch.object(fetch.urllib.request, "urlopen", return_value=response):
+            jid = jobs.submit(self.base + "photo.jpg", "original", str(self.out), {})
+            self.assertTrue(started.wait(3))
+            jobs.cancel(jid)
+            release.set()
+            self.wait_until(lambda: jid not in jobs.THREADS)
+        self.assertEqual(response.reads, 1)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(jobs.public_jobs()[jid]["note"], "")
+
     def test_cancel_stops_at_once_and_keeps_only_what_can_continue(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
         jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})
@@ -411,8 +439,8 @@ class Offline(unittest.TestCase):
         page = {"entries": [{"webpage_url": "https://www.youtube.com/@x/videos", "entries": [video(1), video(2)]},
                             {"webpage_url": "https://www.youtube.com/@x/shorts", "entries": [video(2), video(3), None]}]}
         with unittest.mock.patch.object(tools, "run", return_value=(0, [json.dumps(page)])):
-            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", True), [video(n)["url"] for n in (1, 2, 3)])
-            self.assertEqual(fetch.list_items("https://www.youtube.com/@x", False), ["https://www.youtube.com/@x"])
+            self.assertEqual(list(fetch.list_items("https://www.youtube.com/@x", True).values()), [video(n)["url"] for n in (1, 2, 3)])
+            self.assertEqual(list(fetch.list_items("https://www.youtube.com/@x", False).values()), ["https://www.youtube.com/@x"])
 
     def test_leftovers_of_a_crash_are_cleared(self):
         gone = subprocess.Popen(["true"])
@@ -443,6 +471,84 @@ class Offline(unittest.TestCase):
         self.assertIn(("clip.mp4", len(whole) // 2), Quiet.ranges)  # asked only for the second half
         self.assertFalse(part.exists())
         self.assertAlmostEqual(media.duration(media.probe(self.out / job["files"][0]["name"])), 2, delta=0.1)
+
+    def test_playlist_retry_skips_saved_and_never_reuses_a_different_clip(self):
+        first, second, replacement = (self.base + n for n in ("clip.mp4", "silent.mp4", "surround.mp4"))
+        a, b, c = (fetch._item_key({}, url) for url in (first, second, replacement))
+        finish = jobs.finish
+
+        def stop_second(jid, *args):
+            if jobs.JOBS[jid]["files"]:
+                jobs.cancel(jid)
+                tools.check()
+            return finish(jid, *args)
+
+        with unittest.mock.patch.object(fetch, "list_items", return_value={a: first, b: second}), \
+                unittest.mock.patch.object(jobs, "finish", side_effect=stop_second):
+            jid = jobs.submit(self.base, "mp4-h264", str(self.out), {}, everything=True)
+            self.wait_until(lambda: jobs.JOBS[jid]["status"] in jobs.ENDED and jid not in jobs.THREADS)
+        self.assertEqual(jobs.JOBS[jid]["status"], "cancelled")
+        self.assertTrue(any((self.out / f".origo-part-{jid}-{b}").glob("media-*.mp4")))
+        with unittest.mock.patch.object(fetch, "list_items", return_value={a: first, c: replacement}), \
+                unittest.mock.patch.object(fetch, "stream", wraps=fetch.stream) as stream:
+            retry = jobs.retry(jid)
+            self.wait_until(lambda: jobs.JOBS[retry]["status"] in jobs.ENDED and retry not in jobs.THREADS)
+        self.assertEqual(jobs.JOBS[retry]["status"], "done", jobs.JOBS[retry]["error"])
+        self.assertEqual([call.args[0] for call in stream.call_args_list], [replacement])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"clip.mp4", "surround.mp4"})
+        self.assertIsNotNone(media.probe(jobs.file_path(retry, 1))["audio"])
+        self.assertEqual(len(jobs.public_jobs()[retry]["files"]), 2)
+
+    def test_playlist_key_follows_media_across_url_changes(self):
+        entry = {"ie_key": "Youtube", "id": "abc"}
+        self.assertEqual(fetch._item_key(entry, "old"), fetch._item_key(entry, "new"))
+        self.assertNotEqual(fetch._item_key(entry, "old"), fetch._item_key({**entry, "id": "xyz"}, "old"))
+        generic = {"ie_key": "Generic", "id": "clip"}
+        self.assertNotEqual(fetch._item_key(generic, "a/clip"), fetch._item_key(generic, "b/clip"))
+
+    def test_same_workspace_tracks_the_actual_stream(self):
+        with jobs.workspace(self.out) as tmp:
+            old, _ = fetch.stream(self.base + "silent.mp4", "mp4-h264", tmp, {})
+            new, _ = fetch.stream(self.base + "clip.mp4", "mp4-h264", tmp, {})
+            self.assertNotEqual(old, new)
+            self.assertIsNone(media.probe(old)["audio"])
+            self.assertIsNotNone(media.probe(new)["audio"])
+            data = new.read_bytes()
+            half = len(data) // 2
+            new.rename(new.with_suffix(".mp4.part")).write_bytes(data[:half])
+            Quiet.ranges.clear()
+            resumed, _ = fetch.stream(self.base + "clip.mp4", "mp4-h264", tmp, {})
+            self.assertIn(("clip.mp4", half), Quiet.ranges)
+            self.assertEqual(resumed.read_bytes(), data)
+
+    def test_only_one_retry_after_worker_releases_files(self):
+        running, release = threading.Event(), threading.Event()
+        calls = []
+
+        def stall(jid, *args):
+            calls.append(jid)
+            if len(calls) == 1:
+                running.set()
+                release.wait(5)
+                tools.check()
+
+        with unittest.mock.patch.object(jobs, "run_streams", side_effect=stall), ThreadPoolExecutor(max_workers=2) as pool:
+            jid = jobs.submit(self.base, "wav", str(self.out), {})
+            self.assertTrue(running.wait(3))
+            jobs.cancel(jid)
+            retries = [pool.submit(jobs.retry, jid) for _ in range(2)]
+            try:
+                with self.assertRaises(TimeoutError):
+                    retries[0].result(0.1)
+                self.assertEqual(calls, [jid])
+            finally:
+                release.set()
+            ids = [r.result(3) for r in retries]
+            self.assertEqual(ids.count(None), 1)
+            again = next(i for i in ids if i)
+            self.wait_until(lambda: jobs.JOBS[again]["status"] == "done")
+        self.assertEqual(calls, [jid, again])
+        self.assertNotIn(jid, jobs.JOBS)
 
     def test_clearing_a_stopped_download_deletes_its_parts(self):
         part = self.out / ".origo-part-gone-0"
@@ -554,6 +660,13 @@ class Offline(unittest.TestCase):
                 r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f), *order(f, int(size or 0)),
                                     "--print", "format_id"], capture_output=True, text=True)
                 self.assertEqual(r.stdout.strip(), ids, r.stderr)
+        data = json.loads(meta.read_text())
+        data["formats"][2]["acodec"] = "opus"
+        meta.write_text(json.dumps(data))
+        for f, expected in (("m4a", "surround"), ("mp4-h264", "hd-h264+surround")):
+            r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f, True),
+                                *order(f, 1080), "--print", "format_id"], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), expected, r.stderr)
 
 
 if __name__ == "__main__":
