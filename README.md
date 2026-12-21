@@ -35,12 +35,14 @@ Homebrew builds the app on your Mac, which takes about a minute. The full name o
 **Links.** Paste one or more, anywhere in the window. Origo works with the sites that
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) support.
 
-**Files.** Drop files on the window or the Dock icon, or choose them.
+**Files.** Drop files on the window or the Dock icon, or choose them. To start from Finder, turn on
+**Settings → Finder Quick Action**. Right-click files or folders, then choose **Quick Actions → Convert with Origo**.
+Review the selection and output format in Origo before converting.
 
 | Type | Formats | Good to know |
 |---|---|---|
 | Video | MP4 (H.265, H.264, AV1), MOV (ProRes 422), WebM, GIF | Choose a resolution. Smaller videos are never enlarged. HDR is kept, except in H.264 and GIF. |
-| Audio | WAV, AIFF, FLAC, M4A, Opus, MP3 | Choose the bit depth and sample rate for lossless formats. |
+| Audio | WAV, AIFF, FLAC, M4A (ALAC or AAC), Opus, MP3 | Choose 16-bit or 24-bit for Apple Lossless. AAC and ALAC share the M4A extension. |
 | Image | PNG, JPG, WebP, HEIC, TIFF, PDF, or the original from a link | Opens iPhone photos, most camera raws, Photoshop files, SVG and PDF pages. Several images can go in one PDF. |
 | Document | PDF, DOCX, RTF, TXT | From Word, OpenDocument, RTF, web pages and plain text. Files only. |
 | Zip | ZIP | Files and folders. |
@@ -49,6 +51,8 @@ Homebrew builds the app on your Mac, which takes about a minute. The full name o
 - Text files in old Chinese, Japanese and Western encodings are recognised, and saved as UTF-8.
 - Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
 - Origo never overwrites a file. It adds (2), (3) and so on.
+- Pause and resume individual downloads while Origo is open. Paused jobs keep their worker slot.
+  If the site closes a connection during a long pause, choose **Try again**.
 - Try again resumes audio and video downloads when the site supports it. Playlist retries skip files already saved.
   Unfinished parts are hidden in the save folder. Origo removes them on success or when cleared.
   It also checks for parts older than a week the first time it uses that folder each session.
@@ -75,9 +79,16 @@ The same choice covers Origo, yt-dlp and gallery-dl. Homebrew pins are respected
 | **Suggest updates** | Checks daily and shows the available versions. Choose **Update now** or **Later**. |
 | **Manual** | Waits for **Check now** or **Origo → Check for Updates…**. Choose **Update now** to install. |
 
+In **Suggest updates**, choose **What’s new** to read the release notes before installing.
+The notes come from the Homebrew tap. Settings also shows the notes for the current or offered version.
+
 When an app update is ready, choose **Restart now** or reopen Origo when you're ready.
-Homebrew switches the Applications link to the new version. Origo checks the new app's version
-and signature and waits for it to open successfully before asking Homebrew to remove the old copy.
+Homebrew switches the Applications link to the new version. Starting in 1.2.0, Origo checks
+the new app’s version and signature and opens it in a hidden window with a temporary profile.
+If that launch check fails, Origo restores the previous version through Homebrew and skips automatic
+retries of the failed version. If another copy is running or Homebrew cannot safely isolate the failed
+version, both copies are kept. The check covers in-app updates and runs before restart.
+Once the new window opens normally, Origo asks Homebrew to remove the previous version.
 Your files, settings and saved history stay in place. Downloader updates take effect without a restart.
 
 ## Privacy
@@ -101,6 +112,9 @@ Anything else may break a site's terms or copyright law.
 [Where to get lossless music and samples](docs/lossless-sources.md) lists legal places to look.
 
 ## Uninstall
+
+If enabled, turn off **Finder Quick Action** first. This removes the unmodified
+`~/Library/Services/Convert with Origo.workflow`. Origo leaves edited actions alone.
 
 ```bash
 brew uninstall origo

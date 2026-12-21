@@ -40,6 +40,7 @@ packaging/install.sh
 | `app.py` | The app: settings, the window, and the methods the page can call |
 | `ui/` | The page, which is built into one document. There's no server and no open port. |
 | `origo/mac.py` | The native parts: see-through window, toolbar, menus, Dock and notifications |
+| `origo/finder.py` | The optional Finder Quick Action and its Automator workflow |
 | `origo/jobs.py` | The queue, the history and every kind of job |
 | `origo/storage.py` | Private, atomic settings and history files |
 | `origo/formats.py` | Every format and its choices |

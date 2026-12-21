@@ -52,6 +52,7 @@
     <header><h1 id="savedTitle">Saved</h1><input type="search" id="search" placeholder="Search" aria-label="Search saved files" hidden></header>
     <div class="notice" id="notice" hidden>
       <span id="noticeText" role="status"></span>
+      <button type="button" class="pill" id="whatsNew">What’s new</button>
       <button type="button" class="pill" id="later">Later</button>
       <button type="button" class="pill" id="updateAction">Update now</button>
     </div>
@@ -77,6 +78,8 @@
         <div class="row"><span>Save to<small id="folderPath"></small></span><button type="button" class="pill" id="changeToo">Change</button></div>
         <label class="row"><span>Ask where to save every time</span><input type="checkbox" class="switch" id="askEachTime"></label>
         <label class="row"><span>Notify me when everything is finished</span><input type="checkbox" class="switch" id="notify"></label>
+        <label class="row"><span>Finder Quick Action<small>Add “Convert with Origo” to Finder’s Quick Actions menu.</small></span>
+          <input type="checkbox" class="switch" id="finderAction"></label>
       </div>
       <div class="group">
         <label class="row"><span>Updates<small id="updateHelp"></small></span>
@@ -87,6 +90,7 @@
           </select></span></label>
         <div class="row"><span><span id="updateText" role="status"></span><small id="versions"></small><small id="lastCheck"></small></span>
           <button type="button" class="pill" id="updateButton">Check now</button></div>
+        <details id="releaseNotes"><summary>What’s new in Origo</summary><div id="notesBody"></div></details>
       </div>
       <div class="group">
         <label class="row"><span>Use my login from<small>For sites that need you signed in. Origo reads that browser's cookies.</small></span>

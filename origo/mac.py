@@ -25,7 +25,7 @@ _keep = []  # AppKit doesn't hold on to delegates and targets, so Python must
 
 # ---------- the window ----------
 
-def dress(window, command):
+def dress(window, command, *, visible=True):
     """Make the window see-through, add its toolbar and menus, then show it.
 
     Call this once the page has loaded, because pywebview only puts the page in the window then.
@@ -56,7 +56,8 @@ def dress(window, command):
     _keep.extend((target, bar))
     _menus(target)
     w.makeFirstResponder_(page)
-    w.makeKeyAndOrderFront_(None)
+    if visible:
+        w.makeKeyAndOrderFront_(None)
 
 
 def _backdrop(w):

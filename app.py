@@ -13,13 +13,14 @@ import re
 import shutil
 import signal
 import socket
+import sys
 import threading
 from pathlib import Path
 
 import webview
 from webview.dom import DOMEventHandler
 
-from origo import jobs, mac, storage, update
+from origo import finder, jobs, mac, storage, update
 from origo.fetch import BROWSERS
 from origo.formats import FORMATS, clean, public
 
@@ -31,6 +32,7 @@ SWITCHES = ("askEachTime", "notify")
 TOOLS = ("yt-dlp", "gallery-dl", "ffmpeg", "cwebp")
 MAX_LINKS = 200
 SAVING = threading.Lock()
+TEST_LAUNCH = "--test-launch" in sys.argv[1:]
 
 
 # ---------- settings ----------
@@ -68,6 +70,8 @@ def _save_settings(change):
                  updateChecked=0, updateAvailable=[])
     if "updateChecked" in change:
         s.update(updateChecked=change["updateChecked"], updateAvailable=change.get("updateAvailable", []))
+    if "updateBlocked" in change:
+        s["updateBlocked"] = change["updateBlocked"]
     if "browser" in change:
         s["browser"] = change["browser"] if change["browser"] in BROWSERS else ""
     if isinstance(change.get("choices"), dict):
@@ -159,10 +163,21 @@ class Api:
         self._window = None
         self._waiting = []  # files opened with Origo before the page was ready
         self._restart = None
+        self._page_ready = threading.Event()
 
     def begin(self):
         files, self._waiting = as_files(self._waiting), None
-        return {"formats": public(), "settings": load_settings(), "files": files, "home": str(Path.home())}
+        return {"formats": public(), "settings": load_settings(), "files": files, "home": str(Path.home()),
+                "finder": finder.enabled()}
+
+    def page_ready(self):
+        self._page_ready.set()
+
+    def finder_action(self, enable):
+        keg = update.running_keg()
+        if not keg:
+            raise ValueError("Open the Homebrew version of Origo to manage the Finder action.")
+        return finder.configure(bool(enable), keg.parents[2] / "opt/origo/Origo.app")
 
     def jobs(self, known=()):
         return list(jobs.public_jobs(known).items())  # a list, because the page doesn't get a dict's order
@@ -208,6 +223,9 @@ class Api:
     def update_state(self):
         return dict(update.state)
 
+    def release_notes(self):
+        return update.release_notes()
+
     def check_updates(self, install):
         threading.Thread(target=update.check, args=(bool(install), save_settings), daemon=True).start()
 
@@ -248,16 +266,26 @@ class App:
         self.window.events.closing += self.closing
         self.window.events.loaded += self.loaded
         self.counted = set()  # finished jobs the user has already been told about
-        self.updater = threading.Thread(target=update.keep_current, args=(load_settings, save_settings), daemon=True)
+        self.updater = threading.Thread(target=self.start_when_ready, daemon=True)
 
     def loaded(self):
         mac.on_main(self.show)
         self.window.dom.document.events.drop += DOMEventHandler(self.dropped, prevent_default=True)
 
     def show(self):
-        mac.dress(self.window, self.command)
+        mac.dress(self.window, self.command, visible=not TEST_LAUNCH)
         if self.updater.ident is None:
             self.updater.start()
+
+    def start_when_ready(self):
+        if not self.api._page_ready.wait(30):
+            if TEST_LAUNCH:
+                os._exit(1)
+            return
+        if TEST_LAUNCH:
+            os.write(1, b"ORIGO-READY\n")
+            os._exit(0)
+        update.keep_current(load_settings, save_settings)
 
     def command(self, name):
         """A toolbar button or menu item. Most belong to the page, which knows what's on screen."""
@@ -313,7 +341,8 @@ class App:
         jobs.open_history(SETTINGS_FILE.parent)
         self.counted = set(jobs.JOBS)
         jobs.changed = self.jobs_changed
-        mac.accept_files(self.opened)
+        if not TEST_LAUNCH:
+            mac.accept_files(self.opened)
         mac.set_appearance(settings["appearance"])
         update.restore(settings)
         webview.start()

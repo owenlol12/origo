@@ -133,3 +133,36 @@ test('the mode selector saves each choice and checks respect the selected mode',
   assert.deepEqual(modes, ['manual', 'suggest', 'auto']);
   assert.deepEqual(checks, [false, false, true]);
 });
+
+test('pause and resume act on the selected download and leave Cancel available', async () => {
+  const { node, api, run } = form(), calls = [];
+  api.pause = async (id, paused) => calls.push([id, paused]);
+  const html = (status) => run(`row('job1', { status:'${status}', progress:35, files:[], title:'Clip', label:['WAV'], offers:[] })`);
+  for (const [status, action] of [['downloading', 'pause'], ['paused', 'resume']]) {
+    const output = html(status);
+    assert.match(output, new RegExp('data-' + action + '="job1"'));
+    assert.match(output, /data-cancel="job1"/);
+    node('#jobs').onclick({ target: { closest: () => ({ dataset: { [action]: 'job1' } }) } });
+  }
+  assert.doesNotMatch(html('converting'), /data-pause|data-resume/);
+  assert.deepEqual(calls, [['job1', true], ['job1', false]]);
+});
+
+test('release notes are rendered as text and Finder errors restore the old switch', async () => {
+  const { node, api, run } = form();
+  api.update_state = async () => ({ version:'1.1.0', status:'idle', tools:{}, available:[{name:'origo', version:'1.2.0'}] });
+  api.release_notes = async () => '<a>text only</a>';
+  await run('showUpdates()');
+  assert.match(node('#releaseNotes summary').textContent, /1\.2\.0/);
+  node('#releaseNotes').open = true;
+  await node('#releaseNotes').ontoggle();
+  assert.equal(node('#notesBody').textContent, '<a>text only</a>');
+  assert.equal(node('#notesBody').innerHTML, undefined);
+  const toggle = node('#finderAction');
+  toggle.checked = true;
+  api.finder_action = async () => { throw new Error('An edited action exists'); };
+  await toggle.onchange({target: toggle});
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(node('#msg').textContent, 'An edited action exists');
+});

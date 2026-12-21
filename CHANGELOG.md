@@ -7,8 +7,14 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pause and resume individual downloads without leaving Origo.
+- Save Apple Lossless (ALAC) in M4A files with a choice of bit depth and sample rate.
+- Enable **Convert with Origo** in Settings to send selected files and folders from Finder’s Quick Actions menu.
 - **Suggest updates** checks daily while Origo is open and lets you choose **Update now** or **Later**.
   Settings also shows the last check time. Previous automatic and manual preferences carry over.
+- Read release notes in **What’s new** before accepting a suggested update.
+- In-app updates now launch the replacement with a temporary profile before offering a restart.
+  If that check fails, Origo restores the previous version when Homebrew can safely isolate the failed build.
 
 ### Changed
 

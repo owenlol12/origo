@@ -114,6 +114,13 @@ $('#change').onclick = $('#changeToo').onclick = async () => {
 };
 for (const id of switches) $('#' + id).onchange = (e) => save({ [id]: e.target.checked });
 $('#browser').onchange = (e) => save({ browser: e.target.value });
+$('#finderAction').onchange = async (e) => {
+  const toggle = e.target;
+  toggle.disabled = true;
+  try { toggle.checked = await api().finder_action(toggle.checked); }
+  catch (err) { toggle.checked = !toggle.checked; fail(err); }
+  finally { toggle.disabled = false; }
+};
 $('#updateMode').onchange = async (e) => {
   const mode = $('#updateMode');
   mode.disabled = true;
@@ -138,6 +145,17 @@ addEventListener('keydown', (e) => {
 // ---------- updates ----------
 let updateTimer, updates = { available: [] }, dismissed;
 const noticeKey = (u) => u.restart || u.checked;
+let notesVersion;
+$('#releaseNotes').ontoggle = async () => {
+  if (!$('#releaseNotes').open) return;
+  const version = notesVersion;
+  $('#notesBody').textContent = 'Loading…';
+  try {
+    const notes = await api().release_notes();
+    if (version === notesVersion) $('#notesBody').textContent = notes;
+  } catch (err) { $('#notesBody').textContent = err.message; }
+};
+$('#whatsNew').onclick = () => { openSettings(true); $('#releaseNotes').open = true; };
 async function showUpdates() {
   clearTimeout(updateTimer);
   try {
@@ -150,6 +168,13 @@ async function showUpdates() {
     $('#updateButton').textContent = $('#updateAction').textContent = action;
     $('#updateButton').disabled = busy; $('#updateButton').hidden = busy;
     const offer = u.restart || (settings.updateMode === 'suggest' && u.available.length);
+    const next = u.restart || u.available.find((n) => n.name === 'origo')?.version;
+    $('#whatsNew').hidden = !next || busy;
+    if (notesVersion !== (next || u.version)) {
+      notesVersion = next || u.version;
+      $('#releaseNotes summary').textContent = 'What’s new in Origo ' + notesVersion;
+      $('#releaseNotes').ontoggle();
+    }
     $('#notice').hidden = u.status !== 'updating' && (busy || !offer || dismissed === noticeKey(u));
     $('#updateAction').hidden = $('#later').hidden = busy;
     $('#noticeText').textContent = u.text;
@@ -375,9 +400,11 @@ async function start() {
   try {
     const r = await api().begin();
     formats = r.formats;
+    $('#finderAction').checked = !!r.finder;
     Object.assign(memory, r.settings.choices);
     home = r.home; showSettings(r.settings); showMode(true); settleAll(true); poll(); showUpdates();
     if (r.files.length) addFiles(r.files);
+    await api().page_ready();
   } catch (err) { fail(err); }
 }
 // Right-clicking only does something useful in the links box.
