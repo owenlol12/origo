@@ -185,6 +185,9 @@ class Api:
     def cancel(self, job_id):
         jobs.cancel(job_id)
 
+    def pause(self, job_id, paused):
+        jobs.pause(job_id, bool(paused))
+
     def retry(self, job_id):
         jobs.retry(job_id, login())
 

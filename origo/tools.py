@@ -6,8 +6,10 @@ import subprocess
 import threading
 
 _lock = threading.Lock()
+_resume = threading.Condition(_lock)
 _running = {}     # thread id -> its processes. A job has one thread, but making artwork overlaps a download.
 _stopped = set()  # thread ids whose job was cancelled
+_paused = set()
 
 
 class Stopped(Exception):
@@ -25,7 +27,8 @@ def run(cmd, on_line=lambda line: None):
     Returns (exit code, lines that on_line didn't use). Raises Stopped if the job was cancelled.
     """
     me, rest = threading.get_ident(), []
-    with _lock:
+    with _resume:
+        _resume.wait_for(lambda: me not in _paused)
         if me in _stopped:
             raise Stopped
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -52,19 +55,39 @@ def run(cmd, on_line=lambda line: None):
 
 
 def check():
-    """Raise Stopped if this thread's job was cancelled while no command was running."""
-    if threading.get_ident() in _stopped:
+    """Also pause direct downloads between reads, when there is no child to suspend."""
+    me = threading.get_ident()
+    if me in _paused:
+        with _resume:
+            _resume.wait_for(lambda: me not in _paused)
+    if me in _stopped:
         raise Stopped
+
+
+def pause(thread_id, paused):
+    """Each downloader runs in its own process group, including any fragment workers."""
+    with _resume:
+        if paused:
+            _paused.add(thread_id)
+        else:
+            _paused.discard(thread_id)
+            _resume.notify_all()
+        for proc in _running.get(thread_id, []):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGSTOP if paused else signal.SIGCONT)
 
 
 def begin():
     with _lock:
         _stopped.discard(threading.get_ident())
+        _paused.discard(threading.get_ident())
 
 
 def stop(thread_id):
-    with _lock:
+    with _resume:
         _stopped.add(thread_id)
+        _paused.discard(thread_id)
+        _resume.notify_all()
         for proc in _running.get(thread_id, []):
             _kill(proc)
 

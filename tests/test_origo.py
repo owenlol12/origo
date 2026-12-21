@@ -338,6 +338,60 @@ class Offline(unittest.TestCase):
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(jobs.public_jobs()[jid]["note"], "")
 
+    def test_pausing_direct_download_blocks_reads_until_resume(self):
+        first, release, second = threading.Event(), threading.Event(), threading.Event()
+
+        class Response(io.BytesIO):
+            headers = Message()
+            headers["Content-Type"] = "image/jpeg"
+
+            def read1(self, n):
+                if self.tell():
+                    second.set()
+                else:
+                    first.set()
+                    release.wait(3)
+                return super().read1(128)
+
+        source = (self.web / "photo.jpg").read_bytes()
+        with unittest.mock.patch.object(fetch.urllib.request, "urlopen", return_value=Response(source)):
+            jid = jobs.submit(self.base + "photo.jpg", "original", str(self.out), {})
+            try:
+                self.assertTrue(first.wait(3))
+                jobs.pause(jid, True)
+                release.set()
+                self.assertFalse(second.wait(0.15))
+                self.assertEqual(jobs.public_jobs()[jid]["status"], "paused")
+                jobs.pause(jid, False)
+                self.wait_until(lambda: jid not in jobs.THREADS)
+                self.assertEqual(jobs.file_path(jid, 0).read_bytes(), source)
+            finally:
+                jobs.cancel(jid)
+
+    def test_paused_process_can_resume_or_cancel(self):
+        def download(jid, *args):
+            jobs.update(jid, status="downloading")
+            tools.run([sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(.3)"],
+                      lambda line: ready.set())
+
+        with unittest.mock.patch.object(jobs, "run_streams", side_effect=download):
+            for cancel in (False, True):
+                ready = threading.Event()
+                jid = jobs.submit(self.base, "wav", str(self.out), {})
+                try:
+                    self.assertTrue(ready.wait(4))
+                    jobs.pause(jid, True)
+                    time.sleep(0.45)
+                    self.assertEqual(jobs.public_jobs()[jid]["status"], "paused")
+                    if cancel:
+                        jobs.cancel(jid)
+                    else:
+                        jobs.pause(jid, False)
+                    self.wait_until(lambda jid=jid: jid not in jobs.THREADS)
+                    self.assertEqual(jobs.public_jobs()[jid]["status"], "cancelled" if cancel else "done")
+                finally:
+                    jobs.cancel(jid)
+
     def test_cancel_stops_at_once_and_keeps_only_what_can_continue(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=12", "-c:v", "libx264", "-preset", "ultrafast", str(self.web / "long.mp4"))
         jid = jobs.submit(self.base + "long.mp4", "mp4-h265", str(self.out), {})

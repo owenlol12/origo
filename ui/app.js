@@ -240,12 +240,12 @@ $('#f').onsubmit = async (e) => {
 
 // ---------- saved ----------
 const ended = (j) => ['done', 'error', 'cancelled'].includes(j.status);
-const states = { queued: 'Waiting', downloading: 'Downloading', converting: 'Converting', done: 'Done', error: 'Failed', cancelled: 'Cancelled' };
+const states = { queued: 'Waiting', downloading: 'Downloading', paused: 'Paused', converting: 'Converting', done: 'Done', error: 'Failed', cancelled: 'Cancelled' };
 const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
 const art = { audio: icon('M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4'), video: icon('M8 5.5v13l11-6.5z'),
   image: icon('M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4'), document: icon('M6 3h8l4 4v14H6zM9 12h6M9 16h6'), zip: icon('M5 4h14v16H5zM12 4v3M12 9v2M12 13v2') };
 
-// The same three icons as Safari's downloads: show in Finder, stop, and try again.
+// Compact actions stay on the row they affect.
 const button = (what, data, d) => `<button type="button" class="act" title="${what}" aria-label="${what}" ${data}>${icon(d)}</button>`;
 const find = (id, i) => button('Show in Finder', `data-reveal="${id}" data-index="${i}"`, 'M10.5 4a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13M15.2 15.2L20 20');
 
@@ -254,7 +254,7 @@ function timeLeft(s) {
   return s >= 60 ? `${Math.round(s / 60)}m left` : s ? `${s}s left` : '';
 }
 
-// A row is a picture, three lines of text exactly as tall as the picture, and one button. Anything extra goes underneath.
+// A row is a picture, three lines of text and the actions. Anything extra goes underneath.
 function row(id, j) {
   const one = j.files.length === 1, over = ended(j), first = j.files[0];
   const pct = !over && j.status !== 'queued' && j.progress > 0 ? ` ${Math.round(j.progress)}%` : '';
@@ -265,7 +265,9 @@ function row(id, j) {
     : j.status === 'cancelled' ? line(['Cancelled'])
     : j.error ? `<div class="meta bad wrap">${esc(j.error)}</div>`
     : first?.source && first.source !== first.specs ? line(`From ${first.source}`.split(' · ')) : '';
-  const action = !over ? button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')
+  const pause = j.status === 'paused' ? button('Resume download', `data-resume="${id}"`, 'M8 5v14l11-7z')
+    : j.status === 'downloading' ? button('Pause download', `data-pause="${id}"`, 'M9 6v12M15 6v12') : '';
+  const action = !over ? pause + button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')
     : j.status !== 'done' ? button('Try again', `data-retry="${id}"`, 'M19 12a7 7 0 1 1-2.2-5.1M17 3v4h-4')
     : one ? find(id, 0) : '<span></span>';
   return `<div class="art">${j.cover ? `<img src="${covers.get(id)?.src || ''}" alt="">` : art[j.kind] || art.video}</div>
@@ -273,14 +275,15 @@ function row(id, j) {
     <div class="name"><b title="${esc(j.url || name)}">${esc(name)}</b>${over ? '' : `<span class="meta">${states[j.status]}${pct}</span>`}</div>
     ${line(second)}${third}
   </div>
-  ${action}
+  <div class="actions">${action}</div>
   ${j.note ? `<div class="more meta wrap">${esc(j.note)}</div>` : ''}
   ${(over && j.offers || []).map((o) => `<div class="more"><span class="meta wrap">${esc(o.text)}</span>
     <button type="button" class="pill" data-accept="${id}" data-offer="${o.id}">${esc(o.button)}</button></div>`).join('')}
   ${one ? '' : j.files.map((f, i) => `<div class="more"><span class="file" title="${esc(f.name)}">${esc(f.name)}</span>${find(id, i)}</div>`).join('')}`;
 }
 $('#jobs').onclick = (e) => {
-  const { reveal, index, cancel, retry, accept, offer } = e.target.closest('button')?.dataset || {};
+  const { reveal, index, cancel, pause, resume, retry, accept, offer } = e.target.closest('button')?.dataset || {};
+  if (pause || resume) api().pause(pause || resume, !!pause).then(poll).catch(fail);
   if (reveal) api().reveal(reveal, Number(index)).catch(fail);
   if (cancel) api().cancel(cancel).then(poll).catch(fail);
   if (accept) api().accept(accept, offer).then(poll).catch(fail);

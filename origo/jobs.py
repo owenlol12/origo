@@ -256,6 +256,18 @@ def save_history():
 
 # ---------- stopping ----------
 
+def pause(job_id, paused):
+    """Pause the download phase only. The job and its partial files stay in place."""
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job or job_id not in THREADS or job["status"] != "downloading" and not job.get("paused"):
+            return
+        tools.pause(THREADS[job_id], paused)
+        job["paused"] = paused
+        if paused:
+            job.update(speed="", left=0)
+
+
 def cancel(job_id):
     """Stop a job. Files it already finished stay in the folder."""
     with LOCK:
@@ -265,6 +277,7 @@ def cancel(job_id):
         if job["status"] == "downloading" and job["kind"] != "image":
             job["note"] = "Try again to continue where it stopped."
         job["status"] = "cancelled"
+        job.pop("paused", None)
         if job_id in THREADS:  # still under the lock, so the thread can't have moved on to another job
             tools.stop(THREADS[job_id])
     changed()
@@ -292,6 +305,9 @@ def update(job_id, **kw):
     with LOCK:
         if JOBS[job_id]["status"] != "cancelled":
             JOBS[job_id].update(kw)
+        paused = JOBS[job_id].get("paused")
+    if paused:
+        tools.check()  # a buffered progress line or the transition to conversion raced Pause
 
 
 def add_file(job_id, path, specs, source, item=None):
@@ -330,6 +346,8 @@ def public_jobs(known=()):
                 result[jid] = None
                 continue
             public = {k: v for k, v in job.items() if k != "request"}
+            if job.get("paused"):
+                public.update(status="paused", speed="", left=0)
             public["files"] = [{k: v for k, v in f.items() if k not in ("path", "item")} for f in job["files"]]
             result[jid] = public
         return result
@@ -375,6 +393,8 @@ def run(job_id, source, fmt_id, out_dir, opts, everything, browser):
         update(job_id, status="error", error=f"Something went wrong: {e}")
     finally:
         with FINISHED:
+            if job_id in JOBS and JOBS[job_id].pop("paused", False):
+                tools.pause(threading.get_ident(), False)
             THREADS.pop(job_id, None)
             FINISHED.notify_all()
         save_history()
