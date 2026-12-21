@@ -53,7 +53,7 @@ def duration(info):
 
 
 def bits(stream):
-    """Bit depth of a PCM or FLAC stream."""
+    """Bit depth of a PCM, FLAC or Apple Lossless stream."""
     return int(stream.get("bits_per_raw_sample") or 0) or int(stream.get("bits_per_sample") or 0)
 
 
@@ -74,9 +74,10 @@ def describe(info, image=False):
         if name.startswith("pcm_"):
             out.append("PCM 32-bit float" if name.startswith("pcm_f32") else f"PCM {bits(a)}-bit")
         else:
-            out.append(CODEC_NAMES.get(name, name) + (f" {bits(a)}-bit" if name == "flac" else ""))
+            lossless = name in ("flac", "alac")
+            out.append(CODEC_NAMES.get(name, name) + (f" {bits(a)}-bit" if lossless else ""))
             rate = int(a.get("bit_rate") or (0 if v else info["format"].get("bit_rate")) or 0)
-            if rate and name != "flac":
+            if rate and not lossless:
                 out.append(f"{round(rate / 1000)} kbps")
         out.append(f"{int(a['sample_rate']) / 1000:g} kHz")
         out.append(CHANNELS.get(a["channels"], f"{a['channels']} channels"))
@@ -162,7 +163,7 @@ def _audio_args(fmt_id, a, opts):
     if codec == a["codec_name"] and codec in ("aac", "opus", "mp3") and not downmix:
         return ["-c:a", "copy"]
     unchanged = not downmix and (not rate or int(a["sample_rate"]) == rate)
-    if unchanged and codec == a["codec_name"] == "flac" and str(bits(a)) == depth:
+    if unchanged and codec in ("flac", "alac") and codec == a["codec_name"] and str(bits(a)) == depth:
         return ["-c:a", "copy"]
     wide = a["channels"] > 2 and not downmix
     if codec == "pcm":
@@ -170,6 +171,8 @@ def _audio_args(fmt_id, a, opts):
         args = ["-c:a", {"16": "pcm_s16", "24": "pcm_s24", "32f": "pcm_f32"}[depth] + end]
         if unchanged and args[1] == a["codec_name"]:
             return ["-c:a", "copy"]
+    elif codec == "alac":
+        args = ["-c:a", "alac", "-sample_fmt", "s16p" if depth == "16" else "s32p", "-bits_per_raw_sample", depth]
     else:
         args = {"aac": ["-c:a", "aac_at", "-b:a", "640k" if wide else "320k"],
                 "opus": ["-c:a", "libopus", "-b:a", "510k" if wide else "256k"],
@@ -183,7 +186,7 @@ def _audio_args(fmt_id, a, opts):
         rate = 44100 if int(a["sample_rate"]) % 44100 == 0 else 48000
     if rate and int(a["sample_rate"]) != rate:
         resample += [str(rate), "filter_size=128", "phase_shift=14", "cutoff=0.97"]
-    if depth == "16" and codec in ("pcm", "flac") and (resample or a.get("sample_fmt") not in ("s16", "s16p")):
+    if depth == "16" and codec in ("pcm", "flac", "alac") and (resample or a.get("sample_fmt") not in ("s16", "s16p")):
         resample += ["osf=s16", "dither_method=triangular"]
     if resample:
         chain.append("aresample=" + ":".join(resample))
@@ -311,7 +314,7 @@ def already(fmt_id, src, info, opts):
         return f["kind"] == "video"
     if fmt_id == "mov-prores":
         return a["codec_name"] == "pcm_s24le" and (a["channels"] <= 2 or bool(opts.get("surround")))
-    if f.get("audio") in ("pcm", "flac"):
+    if f.get("audio") in ("pcm", "flac", "alac"):
         depth = "32f" if a["codec_name"].startswith("pcm_f32") else str(bits(a))
         same = a["codec_name"].startswith(f["audio"]) and depth == opts["depth"] and opts["rate"] in (0, int(a["sample_rate"]))
         return same and (a["channels"] <= 2 or bool(opts.get("surround")))

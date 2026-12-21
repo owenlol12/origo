@@ -153,12 +153,12 @@ class Offline(unittest.TestCase):
         src = self.web / "song.wav"
         ff("-f", "lavfi", "-i", "sine=440:r=96000:d=1", "-ac", "2", "-c:a", "pcm_s24le", "-metadata", "artist=Someone", str(src))
         before = src.read_bytes()
-        for fmt in ("flac", "mp3", "m4a", "opus", "aiff"):
+        for fmt in ("flac", "alac", "mp3", "m4a", "opus", "aiff"):
             with self.subTest(fmt):
                 info = media.probe(self.saved("song.wav", fmt, local=True))
                 tags = {k.lower(): v for s in (info["format"], info["audio"]) for k, v in s.get("tags", {}).items()}
                 self.assertEqual(tags.get("artist"), "Someone")
-                if fmt in ("flac", "aiff"):
+                if fmt in ("flac", "alac", "aiff"):
                     self.assertEqual(info["audio"]["sample_rate"], "96000")
         self.assertEqual(src.read_bytes(), before)
 
@@ -231,7 +231,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(out, md5(self.web / "clip.mp4"))
 
     def test_matching_lossless_streams_are_copied_only_when_compatible(self):
-        for fmt, codec in (("flac", "flac"), ("wav", "pcm_s16le"), ("aiff", "pcm_s16be")):
+        for fmt, codec in (("flac", "flac"), ("alac", "alac"), ("wav", "pcm_s16le"), ("aiff", "pcm_s16be")):
             with self.subTest(fmt):
                 track = {"codec_name": codec, "bits_per_sample": 16, "sample_fmt": "s16",
                          "sample_rate": "48000", "channels": 2}
@@ -252,8 +252,23 @@ class Offline(unittest.TestCase):
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav", surround=True))["audio"]["channels"], 6)
         self.assertEqual(media.probe(self.saved("surround.mp4", "mp3", surround=True))["audio"]["channels"], 2)
 
+    def test_apple_lossless_round_trip_and_m4a_codec_choice(self):
+        for depth in ("16", "24"):
+            source = self.web / f"source-{depth}.wav"
+            ff("-f", "lavfi", "-i", "anoisesrc=r=48000:d=0.2:seed=5", "-c:a", f"pcm_s{depth}le", source)
+            dest = self.saved(source.name, "alac", local=True, depth=depth)
+            info = media.probe(dest)
+            self.assertEqual((dest.suffix, info["audio"]["codec_name"], media.bits(info["audio"])), (".m4a", "alac", int(depth)))
+            self.assertIn(f"ALAC {depth}-bit", media.describe(info))
+            samples = [subprocess.check_output(["ffmpeg", "-v", "error", "-i", f, "-f", f"s{depth}le", "-"]) for f in (source, dest)]
+            self.assertEqual(samples[0], samples[1])
+            self.assertTrue(media.already("alac", dest, info, clean("alac", {"depth": depth})))
+            self.assertFalse(media.already("m4a", dest, info, {}))
+        aac = self.saved("clip.mp4", "m4a", local=True)
+        self.assertFalse(media.already("alac", aac, media.probe(aac), clean("alac", {})))
+
     def test_resample(self):
-        for fmt in ("wav", "aiff", "flac"):
+        for fmt in ("wav", "aiff", "flac", "alac"):
             self.assertEqual(media.probe(self.saved("clip.mp4", fmt, rate=44100))["audio"]["sample_rate"], "44100")
 
     def test_silent_video(self):

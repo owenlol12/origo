@@ -33,6 +33,8 @@ FORMATS = {
                  detail="Uncompressed. Same audio as a WAV."),
     "flac": dict(kind="audio", name="FLAC", codec="Lossless", ext="flac", audio="flac", depths=("16", "24"),
                  detail="Same audio as a WAV, in a smaller file. Opens in Logic Pro."),
+    "alac": dict(kind="audio", name="M4A", codec="ALAC", ext="m4a", audio="alac", depths=("16", "24"),
+                 detail="Apple Lossless. Keeps the audio in a smaller file for Music and other Apple apps."),
     "m4a": dict(kind="audio", name="M4A", codec="AAC", ext="m4a", audio="aac", want=AAC,
                 detail="Compressed. Kept exactly as it is when the source is already AAC."),
     "opus": dict(kind="audio", name="Opus", codec="Ogg", ext="opus", audio="opus", want=OPUS,
