@@ -15,7 +15,8 @@ from origo import finder, jobs, update
 
 class Updates(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # macOS aliases /var to /private/var. Compare resolved paths just as the running app does.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.link = self.root / "opt" / "origo"
         self.link.parent.mkdir()
         self.enterContext(patch.object(app, "SETTINGS_FILE", self.root / "settings.json"))
