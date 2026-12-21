@@ -51,9 +51,11 @@ Review the selection and output format in Origo before converting.
 - Text files in old Chinese, Japanese and Western encodings are recognised, and saved as UTF-8.
 - Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
 - Origo never overwrites a file. It adds (2), (3) and so on.
-- Pause and resume individual downloads while Origo is open. Paused jobs keep their worker slot.
+- Pause and resume individual downloads while Origo is open. A paused job frees its place.
+  If three other jobs are running, the resumed download gets the next available place.
   If the site closes a connection during a long pause, choose **Try again**.
 - Try again resumes audio and video downloads when the site supports it. Playlist retries skip files already saved.
+  **Save all** continues the original playlist or gallery, skipping identified items still in the save folder.
   Unfinished parts are hidden in the save folder. Origo removes them on success or when cleared.
   It also checks for parts older than a week the first time it uses that folder each session.
 - **Move originals to the Trash** starts off. If you turn it on, Origo keeps the original when a conversion fails
@@ -97,7 +99,7 @@ Origo has no accounts, tracking or server. Downloads contact sites and their med
 If you choose **Use my login from**, the downloaders read that browser's cookies to sign in to the site in your link. It's off by default.
 
 Origo saves settings, previews and up to 200 finished jobs in `~/Library/Application Support/Origo`.
-The history includes full file paths and original links so you can retry jobs. These files are private to your
+The history includes full file paths, original links and item identifiers so you can continue jobs. These files are private to your
 Mac account and stored in plain text. Unfinished downloads can also contain links and metadata in the save folder.
 Use **Clear Finished** and let the undo period expire to remove those entries and their unfinished parts. Saved files stay in place.
 

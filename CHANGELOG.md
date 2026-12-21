@@ -5,6 +5,24 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-21
+
+### Fixed
+
+- **Save all** skips playlist tracks and gallery images already saved by the original job.
+  A missing file can be downloaded again.
+- Pausing a download frees a place for another job. Resuming takes the next available place.
+
+### Changed
+
+- Playlists share downloader launches and convert up to three audio tracks at a time.
+  Gallery images convert in parallel and keep their original order.
+- Origo prefers compatible WebM and HEVC streams at the requested size, frame rate and dynamic range.
+  It can then copy the video without encoding it again.
+- H.264 encoding uses Apple hardware when available and falls back to software. File sizes can change.
+- Common 16-bit and 24-bit PCM WAV inputs open faster. Finished files still go through the same checks.
+- Bursts of completed jobs share a history write, leaving the queue responsive.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added
@@ -70,7 +88,8 @@ The first public version.
 - A see-through native window, equally so in light and dark.
 - Updates for Origo and its downloaders, through Homebrew.
 
-[Unreleased]: https://github.com/owenlol12/origo/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/owenlol12/origo/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/owenlol12/origo/releases/tag/v1.2.1
 [1.2.0]: https://github.com/owenlol12/origo/releases/tag/v1.2.0
 [1.1.0]: https://github.com/owenlol12/origo/releases/tag/v1.1.0
 [1.0.0]: https://github.com/owenlol12/origo/releases/tag/v1.0.0

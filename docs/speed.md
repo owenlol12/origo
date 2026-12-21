@@ -2,6 +2,33 @@
 
 Measured on an M2 Max Mac on Wi-Fi, in December 2026.
 
+## Origo 1.2.1
+
+Medians of three runs after warming up, alternating versions on the same Mac with FFmpeg 9.1.
+These tests used generated media. They measure local processing and downloader startup.
+
+| Workload | 1.2.0 | 1.2.1 |
+|---|---:|---:|
+| Six two-second MP4s from a local HTTP server to Apple Lossless | 4.095 s | 0.764 s |
+| Twelve 1920 × 1080 PNG gallery images on disk to WebP | 1.077 s | 0.249 s |
+| Twelve two-second stereo 24-bit WAV files to FLAC | 0.421 s | 0.285 s |
+| Eight seconds of 1080p30 FFV1 to H.264 | 1.414 s | 0.905 s |
+| Six seconds of 720p30 video to VP9 WebM with two source codecs available | 2.501 s | 0.109 s |
+
+The playlist test started with the list of links. The decoded audio samples matched.
+The gallery and FLAC files matched byte for byte. Real sites add page extraction time, bandwidth
+limits and throttling. Origo batches up to six audio or two video entries in one yt-dlp process
+and retries unfinished items individually.
+
+H.264 used VideoToolbox at quality 75. The test pattern produced a 12.46 MB file compared with
+11.60 MB using x264. Structural similarity to the source was 0.9819 and 0.9817 respectively.
+The tradeoff varies by content. If the hardware encoder is unavailable, Origo can use x264.
+For a software comparison, launch the executable with `ORIGO_H264_ENCODER=libx264`.
+
+The WebM test simulated a site offering AV1 and VP9 at the same resolution, frame rate and dynamic
+range. It timed local processing from each selected source, excluding the download. Choosing VP9
+let Origo copy its video packets unchanged. When only AV1 is available, WebM still needs an encode.
+
 ## Downloads
 
 A download can't be faster than the connection. On the connection these were measured on, it was 8-10 Mbps:
@@ -23,7 +50,7 @@ How Origo downloads:
 - **One connection per file**, sent in 10 MB pieces for YouTube, which is how yt-dlp avoids YouTube's slow lane.
 - **Four pieces at once for split streams** (HLS and DASH), which many sites use. With one at a time, each piece waits for
   a request to cross the internet and back. That matters on fast connections, not on this one.
-- **Up to three links at the same time.** Together they still share one connection.
+- **Up to three active links at the same time.** They share the available bandwidth. Paused jobs give up their place.
 - **Try again** resumes supported streams and skips playlist entries already saved.
 
 Not measured: a connection faster than 10 Mbps. aria2c timed faster at first, but only because it reserves the
