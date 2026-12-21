@@ -64,6 +64,8 @@ def run(cmd, on_line=lambda line: None):
             _kill(proc)
             with _lock:
                 _running[me].remove(proc)
+                if not _running[me]:
+                    del _running[me]
                 stopped = me in _stopped
     if stopped:
         raise Stopped

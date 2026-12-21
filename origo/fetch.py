@@ -22,6 +22,7 @@ APPLE_EXTS = ("heic", "heif", "svg", "psd", "jp2", "jxl", "ico", "icns", "tga", 
               "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw")
 GALLERY_LIMIT = 50
 PIECES = 4  # pieces of a split stream to download at once. See docs/speed.md.
+MEDIA_TEMPLATE = "media-%(id).80S.%(format_id).50S.%(ext)s"
 LOGIN_RE = re.compile(r"log ?in|sign in|cookies|authenticat|authoriz|private|AuthRequired", re.I)
 OFFLINE_RE = re.compile(r"Failed to resolve|nodename nor servname|NameResolutionError|Network is unreachable", re.I)
 
@@ -109,7 +110,7 @@ def stream(url, fmt_id, tmp, opts, browser=None, on_title=lambda t: None, on_pro
     """Download the source streams for a video or audio format. Returns (file, info)."""
     # A link can resolve to a changing first playlist item, even with "save all" off.
     # Bind the bytes to the actual selection, independently of the enclosing playlist.
-    template = "media-%(id).80S.%(format_id).50S.%(ext)s"
+    template = MEDIA_TEMPLATE
     if any(tmp.glob("media.*.part")):  # single-link partials from earlier builds
         previous = tmp / "media.info.json"
         try:
@@ -118,44 +119,97 @@ def stream(url, fmt_id, tmp, opts, browser=None, on_title=lambda t: None, on_pro
             metadata = None
         if isinstance(metadata, dict) and not metadata.get("playlist_id"):
             template = "media.%(ext)s"
+    saved = []
+
+    def start(folder, title):
+        on_title(title)
+        cover = next((p for p in folder.glob("cover.*") if _is_image(p)), None)
+        if cover:
+            on_cover(cover)
+
+    code, log = _download([url], fmt_id, tmp, opts, browser, template, start, on_progress, saved.append)
+    if code or not saved or not saved[-1].is_file():
+        if any("is_live" in x for x in log):
+            raise MediaError("That's a live stream. Try again when it has finished.")
+        raise MediaError(friendly(log, fmt_id, browser))
+    return saved[-1], _info(tmp)
+
+
+def _info(folder):
+    path = folder / "media.info.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _download(urls, fmt_id, tmp, opts, browser, template, start, progress, finished, identify=None):
+    folder = Path(str(tmp).replace("%", "%%"))
+    if identify:
+        folder /= "%(autonumber)05d"
     cmd = _ytdlp(
         "-f", selector(fmt_id, opts.get("surround")), *order(fmt_id, opts.get("resolution")), "--merge-output-format", "mp4/mkv",
         "--concurrent-fragments", str(PIECES), "--abort-on-unavailable-fragments",
         "--no-playlist", "--playlist-items", "1", "--no-write-playlist-metafiles", "--match-filters", "!is_live",
-        "--write-info-json", "-o", str(tmp / template), "-o", "infojson:" + str(tmp / "media"),
-        "--write-thumbnail", "-o", "thumbnail:" + str(tmp / "cover.%(ext)s"),
+        "--write-info-json", "-o", str(folder / template), "-o", "infojson:" + str(folder / "media"),
+        "--write-thumbnail", "-o", "thumbnail:" + str(folder / "cover.%(ext)s"),
         "--newline", "--progress", "--progress-delta", "0.25", "--progress-template",
         "download:ORIGO-P %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s "
         "%(progress.speed)s %(progress.eta)s",
-        "--print", "before_dl:ORIGO-T %(title)j", "--print", "after_move:ORIGO-F %(filepath)j", "--", url, browser=browser)
+        *(["--print", "before_dl:ORIGO-B %(autonumber)d %(original_url)j"] if identify else []),
+        "--print", "before_dl:ORIGO-T %(title)j", "--print", "after_move:ORIGO-F %(filepath)j", "--", *urls, browser=browser)
 
-    saved = None
+    current = tmp
 
     def line(text):
-        nonlocal saved
-        if text.startswith("ORIGO-T "):
-            on_title(json.loads(text[8:]))
-            # The artwork is already saved, but yt-dlp only gives it its final name at the end.
-            cover = next((p for p in tmp.glob("cover.*") if _is_image(p)), None)
-            if cover:
-                on_cover(cover)
+        nonlocal current
+        if identify and text.startswith("ORIGO-B "):
+            number, raw = text[8:].split(" ", 1)
+            current = tmp / f"{int(number):05d}"
+            identify(current, json.loads(raw))
+        elif text.startswith("ORIGO-T "):
+            start(current, json.loads(text[8:]))
         elif text.startswith("ORIGO-F "):
-            saved = Path(json.loads(text[8:]))
+            finished(Path(json.loads(text[8:])))
         elif text.startswith("ORIGO-P "):
             done, total, guess, speed, left = (float(x) if re.match(r"[\d.]+$", x) else 0 for x in text.split()[1:6])
             if total or guess:
-                on_progress(min(100.0, 100 * done / (total or guess)), speed, left)
+                progress(min(100.0, 100 * done / (total or guess)), speed, left)
         else:
             return None
         return False
-    code, log = tools.run(cmd, line)
-    if code or not saved or not saved.is_file():
-        if any("is_live" in x for x in log):
-            raise MediaError("That's a live stream. Try again when it has finished.")
-        raise MediaError(friendly(log, fmt_id, browser))
-    info_file = tmp / "media.info.json"
-    info = json.loads(info_file.read_text()) if info_file.exists() else {}
-    return saved, info
+    return tools.run(cmd, line)
+
+
+def stream_batch(destinations, fmt_id, tmp, opts, browser, start, progress, ready):
+    """Download fresh entries together. Bind each numbered folder to its actual input, never its list position."""
+    folders = {}
+    missing = set(destinations)
+
+    def identify(folder, url):
+        if url in missing:
+            folders[folder] = url
+
+    def retain(folder):
+        url = folders.pop(folder)
+        target = destinations[url]
+        if folder.is_dir() and not target.exists():
+            folder.chmod(0o700)
+            folder.rename(target)
+            return url, target
+        return url, None
+
+    def finished(path):
+        if path.parent not in folders or not path.is_file():
+            return
+        url, target = retain(path.parent)
+        if target:
+            missing.discard(url)
+            ready(url, target / path.name, _info(target))
+
+    try:
+        _, log = _download(destinations, fmt_id, tmp, opts, browser, MEDIA_TEMPLATE, start, progress, finished, identify)
+    finally:
+        for folder in list(folders):
+            retain(folder)  # interrupted entries resume individually in their stable workspaces
+    return [friendly(log, fmt_id, browser)] * len(missing)
 
 
 def direct_image(url, tmp):

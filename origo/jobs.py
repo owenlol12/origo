@@ -9,7 +9,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -494,19 +494,26 @@ def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
         saved = {f["item"] for f in JOBS[job_id]["files"]}
     failed = []
     extra = ""
-    for i, (key, item) in enumerate(items.items()):
+    remaining = ((i, key, item) for i, (key, item) in enumerate(items.items()) if key not in saved)
+    for batch in itertools.batched(remaining, 6 if FORMATS[fmt_id]["kind"] == "audio" else 2):
         tools.check()
-        if key in saved:
+        destinations = {link: Path(out_dir) / f".origo-part-{work}-{key}" for _, key, link in batch}
+        # Retry individually, including when a redirect obscured the original link in a batch.
+        if (work == job_id and len(batch) > 1 and len(destinations) == len(batch)
+                and sum(len(u.encode()) for u in destinations) < 65536 and not any(p.exists() for p in destinations.values())):
+            failed.extend(_run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, len(items)))
             continue
-        if len(items) > 1:
-            update(job_id, note=f"{i + 1} of {len(items)}")
-        try:
-            with workspace(out_dir, keep=f"{work}-{key}") as tmp:
-                extra = run_stream(job_id, item, fmt_id, out_dir, tmp, opts, browser, key if everything else None)
-        except media.MediaError as e:
-            if len(items) == 1:
-                raise
-            failed.append(str(e))
+        for i, key, item in batch:
+            tools.check()
+            if len(items) > 1:
+                update(job_id, note=f"{i + 1} of {len(items)}")
+            try:
+                with workspace(out_dir, keep=f"{work}-{key}") as tmp:
+                    extra = run_stream(job_id, item, fmt_id, out_dir, tmp, opts, browser, key if everything else None)
+            except media.MediaError as e:
+                if len(items) == 1:
+                    raise
+                failed.append(str(e))
     if failed:
         update(job_id, title="", note=f"{len(items) - len(failed)} of {len(items)} saved. Try again to finish.")
         raise media.MediaError(failed[0])
@@ -518,16 +525,78 @@ def run_streams(job_id, url, fmt_id, out_dir, opts, everything, browser):
         update(job_id, title="", note=f"{len(items)} of {len(items)} saved.")
 
 
-def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
-    update(job_id, status="downloading", progress=0)
-
+def _download_progress(job_id):
     def progress(done, speed, left):
         update(job_id, progress=done, speed=f"{size(speed)}/s" if speed else "", left=round(left))
-    src, info = fetch.stream(url, fmt_id, tmp, opts, browser, on_progress=progress,
-                             on_title=lambda t: update(job_id, title=t), on_cover=lambda p: set_cover(job_id, p))
+    return progress
+
+
+def _metadata(info, url):
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
             "date": info.get("upload_date"), "comment": fetch.public_link(info.get("webpage_url") or url)}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
+    return tags, channels
+
+
+def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, total):
+    """Overlap a bounded number of conversions with one downloader. Publish in source order."""
+    keys = {url: key for _, key, url in batch}
+    audio = FORMATS[fmt_id]["kind"] == "audio"
+    pending, failed = deque(), []
+    update(job_id, status="downloading", progress=0, note=f"{batch[0][0] + 1}–{batch[-1][0] + 1} of {total}")
+
+    def start(folder, title):
+        update(job_id, title=title, status="downloading", progress=0, speed="", left=0)
+        if not cover_path(job_id):
+            cover = next((p for p in folder.glob("cover.*") if fetch._is_image(p)), None)
+            if cover:
+                set_cover(job_id, cover)
+
+    def convert_audio(src, tags):
+        probed = media.probe(src)
+        out = src.parent / f"out.{FORMATS[fmt_id]['ext']}"
+        result = media.convert(fmt_id, src, out, probed, opts, tags)
+        return out, probed, result
+
+    def publish():
+        future, item, title, channels = pending.popleft()
+        try:
+            out, probed, result = future.result()
+            _publish_media(job_id, out, probed, result, title, fmt_id, out_dir, opts, channels, item)
+            shutil.rmtree(out.parent, ignore_errors=True)
+        except media.MediaError as e:
+            failed.append(str(e))
+
+    def ready(url, src, info):
+        tools.check()
+        tags, channels = _metadata(info, url)
+        item, title = keys[url], info.get("title")
+        if audio:
+            pending.append((tools.submit(pool, convert_audio, src, tags), item, title, channels))
+            if len(pending) >= SLOTS:
+                publish()
+        else:
+            try:
+                finish(job_id, src, media.probe(src), title, fmt_id, out_dir, src.parent, opts, tags, channels, item)
+                shutil.rmtree(src.parent, ignore_errors=True)
+            except media.MediaError as e:
+                failed.append(str(e))
+
+    # The pool belongs to this batch. Pausing its process group cannot strand another job's workers.
+    with workspace(out_dir) as tmp, ThreadPoolExecutor(max_workers=SLOTS) as pool:
+        failed.extend(fetch.stream_batch(destinations, fmt_id, tmp, opts, browser, start, _download_progress(job_id), ready))
+        if pending:
+            update(job_id, status="converting", progress=0, speed="", left=0)
+        while pending:
+            publish()
+    return failed
+
+
+def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
+    update(job_id, status="downloading", progress=0)
+    src, info = fetch.stream(url, fmt_id, tmp, opts, browser, on_progress=_download_progress(job_id),
+                             on_title=lambda t: update(job_id, title=t), on_cover=lambda p: set_cover(job_id, p))
+    tags, channels = _metadata(info, url)
     count = info.get("playlist_count") or 0
     offer_all = count > 1 and item is None
     if offer_all:
@@ -557,6 +626,11 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
             ENCODER.release()
     else:
         result = go()
+    return _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item)
+
+
+def _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item):
+    f, want = FORMATS[fmt_id], opts.get("resolution")
     tools.check()
     specs = media.describe(result)
     if f["kind"] == "audio":

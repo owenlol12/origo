@@ -816,6 +816,52 @@ class Offline(unittest.TestCase):
         self.assertFalse(part.exists())
         self.assertAlmostEqual(media.duration(media.probe(self.out / job["files"][0]["name"])), 2, delta=0.1)
 
+    def test_batch_isolates_same_names_and_survives_a_failed_middle_url(self):
+        urls = [self.base + n for n in ("a/song.wav", "missing.wav", "b/song.wav")]
+        for i, name in enumerate(("a", "b")):
+            folder = self.web / name
+            folder.mkdir()
+            ff("-f", "lavfi", "-i", f"sine=frequency={440 + i * 110}:r=48000:d=1", "-c:a", "pcm_s16le", str(folder / "song.wav"))
+        items = {fetch._item_key({}, url): url for url in urls}
+        with unittest.mock.patch.object(fetch, "list_items", return_value=items), \
+                unittest.mock.patch.object(tools, "run", wraps=tools.run) as run:
+            jid = jobs.submit(self.base, "flac", str(self.out), clean("flac", {"depth": "16"}), True)
+            self.wait_until(lambda: jobs.JOBS[jid]["status"] in jobs.ENDED and jid not in jobs.THREADS)
+        job = jobs.JOBS[jid]
+        self.assertEqual(job["status"], "error")
+        self.assertIn("2 of 3 saved", job["note"])
+        self.assertEqual([f["item"] for f in job["files"]], list(items)[::2])
+        self.assertEqual([f["name"] for f in job["files"]], ["song.flac", "song (2).flac"])
+        self.assertEqual(sum(c.args[0][0] == "yt-dlp" for c in run.call_args_list), 1)
+        for i, name in enumerate(("a", "b")):
+            def samples(path):
+                return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-"])
+            self.assertEqual(samples(jobs.file_path(jid, i)), samples(self.web / name / "song.wav"))
+
+    def test_cancel_batch_joins_helpers_and_keeps_only_matched_parts(self):
+        urls = [self.base + n for n in ("clip.mp4", "surround.mp4")]
+        items = {fetch._item_key({}, url): url for url in urls}
+        started = threading.Event()
+
+        def convert(*args):
+            tools.run([sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(30)"],
+                      lambda line: started.set())
+
+        with unittest.mock.patch.object(fetch, "list_items", return_value=items), \
+                unittest.mock.patch.object(media, "convert", side_effect=convert):
+            jid = jobs.submit(self.base, "flac", str(self.out), clean("flac", {}), True)
+            try:
+                self.assertTrue(started.wait(10))
+            finally:
+                jobs.cancel(jid)
+            self.wait_until(lambda: jid not in jobs.THREADS, timeout=4)
+        self.assertEqual(jobs.JOBS[jid]["status"], "cancelled")
+        self.assertEqual(jobs.JOBS[jid]["files"], [])
+        self.assertTrue(any(self.out.iterdir()))
+        self.assertTrue(all(p.name in {f".origo-part-{jid}-{k}" for k in items} for p in self.out.iterdir()))
+        jobs.clear([jid])
+        self.assertFalse(any(self.out.iterdir()))
+
     def test_playlist_retry_skips_saved_and_never_reuses_a_different_clip(self):
         first, second, replacement = (self.base + n for n in ("clip.mp4", "silent.mp4", "surround.mp4"))
         a, b, c = (fetch._item_key({}, url) for url in (first, second, replacement))
