@@ -8,6 +8,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -27,10 +28,15 @@ PARTS_KEPT_FOR = 7 * 24 * 3600  # a stopped download can be continued for a week
 READY = threading.Event()  # cleared while the downloaders are being updated, so no job starts halfway through
 READY.set()
 _history = None  # where finished jobs are kept between launches. Unset in tests.
+_history_timer = None
+_history_writer = threading.Lock()
 _covers = Path(COVERS.name)
 _cleared = set()  # folders already checked for leftovers
 changed = lambda: None  # noqa: E731 - the app sets this to hear when a job starts or ends
-POOL = ThreadPoolExecutor(max_workers=3)  # links, videos and zips: each already uses the connection or every core
+# Paused downloads retain their open connection and thread, but give up their place in the active three.
+SLOTS = 3
+_waiting = OrderedDict()  # job id -> arguments, or None for a suspended thread waiting to resume
+_workers = {}
 PHOTOS = ThreadPoolExecutor(max_workers=max(3, (os.cpu_count() or 6) // 2))  # a photo uses one core, so run more at once
 ENCODER = threading.Lock()  # video encodes run one at a time; they share one hardware encoder
 
@@ -161,8 +167,30 @@ def submit(source, fmt_id, out_dir, opts, everything=False, browser=None, work=N
                         "format": fmt_id, "dir": out_dir, "opts": opts, "everything": everything, "work": work or job_id}}
     changed()
     photo = isinstance(source, Path) and FORMATS[fmt_id]["kind"] == "image"
-    (PHOTOS if photo else POOL).submit(run, job_id, source, fmt_id, out_dir, opts, everything, browser)
+    args = (job_id, source, fmt_id, out_dir, opts, everything, browser)
+    if photo:
+        PHOTOS.submit(run, *args)
+    else:
+        with LOCK:
+            _waiting[job_id] = args
+            _dispatch()
     return job_id
+
+
+def _dispatch():
+    """Start queued work in order. Caller holds LOCK. Create threads only when there's an active slot."""
+    active = sum(not JOBS.get(i, {}).get("paused") for i in _workers)
+    while _waiting and active < SLOTS:
+        jid, args = _waiting.popitem(last=False)
+        if jid not in JOBS or JOBS[jid]["status"] in ENDED:
+            continue
+        if args is None:
+            JOBS[jid].pop("paused", None)
+            tools.pause(THREADS[jid], False)
+        else:
+            worker = _workers[jid] = threading.Thread(target=run, args=args)
+            worker.start()
+        active += 1
 
 
 def retry(job_id, browser=None):
@@ -246,12 +274,28 @@ def open_history(folder):
             cover.unlink()
 
 
+def _schedule_history():
+    """Combine bursts of completions into one write. Caller holds LOCK."""
+    global _history_timer
+    if _history and _history_timer is None:
+        _history_timer = threading.Timer(0.1, save_history)
+        _history_timer.start()
+
+
 def save_history():
-    if not _history:
-        return
-    with LOCK:
-        ended = [(i, j) for i, j in JOBS.items() if j["status"] in ENDED][-HISTORY_LIMIT:]
-        storage.write_json(_history, dict(ended))
+    """Serialize writes, including the synchronous flush on clear or quit, outside the queue lock."""
+    global _history_timer
+    with _history_writer:
+        with LOCK:
+            if _history_timer:
+                _history_timer.cancel()
+                _history_timer = None
+            if not (path := _history):
+                return
+            ended = [(i, j) for i, j in JOBS.items() if j["status"] in ENDED][-HISTORY_LIMIT:]
+            # Completed file entries and requests are immutable, but a cancelled worker can still append.
+            snapshot = {i: {**j, "files": list(j["files"]), "offers": list(j["offers"])} for i, j in ended}
+        storage.write_json(path, snapshot)
 
 
 # ---------- stopping ----------
@@ -262,10 +306,14 @@ def pause(job_id, paused):
         job = JOBS.get(job_id)
         if not job or job_id not in THREADS or job["status"] != "downloading" and not job.get("paused"):
             return
-        tools.pause(THREADS[job_id], paused)
-        job["paused"] = paused
-        if paused:
+        if paused and not job.get("paused"):
+            tools.pause(THREADS[job_id], True)
+            job["paused"] = True
             job.update(speed="", left=0)
+        elif not paused and job.get("paused"):
+            _waiting[job_id] = None
+            _waiting.move_to_end(job_id, last=False)
+        _dispatch()
 
 
 def cancel(job_id):
@@ -277,9 +325,11 @@ def cancel(job_id):
         if job["status"] == "downloading" and job["kind"] != "image":
             job["note"] = "Try again to continue where it stopped."
         job["status"] = "cancelled"
+        _waiting.pop(job_id, None)
         job.pop("paused", None)
         if job_id in THREADS:  # still under the lock, so the thread can't have moved on to another job
             tools.stop(THREADS[job_id])
+        _schedule_history()
     changed()
 
 
@@ -293,8 +343,11 @@ def shut_down():
     for job_id in list(JOBS):
         cancel(job_id)
     READY.set()
-    for pool in (POOL, PHOTOS):
-        pool.shutdown(wait=True, cancel_futures=True)
+    with LOCK:
+        workers = list(_workers.values())
+    for worker in workers:
+        worker.join()
+    PHOTOS.shutdown(wait=True, cancel_futures=True)
     save_history()
     COVERS.cleanup()
 
@@ -347,7 +400,7 @@ def public_jobs(known=()):
                 continue
             public = {k: v for k, v in job.items() if k != "request"}
             if job.get("paused"):
-                public.update(status="paused", speed="", left=0)
+                public.update(status="queued" if jid in _waiting else "paused", speed="", left=0)
             public["files"] = [{k: v for k, v in f.items() if k not in ("path", "item")} for f in job["files"]]
             result[jid] = public
         return result
@@ -396,8 +449,11 @@ def run(job_id, source, fmt_id, out_dir, opts, everything, browser):
             if job_id in JOBS and JOBS[job_id].pop("paused", False):
                 tools.pause(threading.get_ident(), False)
             THREADS.pop(job_id, None)
+            _waiting.pop(job_id, None)
+            if _workers.pop(job_id, None):
+                _dispatch()
+            _schedule_history()
             FINISHED.notify_all()
-        save_history()
         changed()
 
 

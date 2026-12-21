@@ -403,6 +403,34 @@ class Offline(unittest.TestCase):
             finally:
                 jobs.cancel(jid)
 
+    def test_pause_releases_a_slot_and_resume_waits_for_capacity(self):
+        release = threading.Event()
+
+        def hold(jid, *args):
+            jobs.update(jid, status="downloading")
+            while not release.wait(0.02):
+                tools.check()
+
+        with unittest.mock.patch.object(jobs, "run_streams", side_effect=hold):
+            ids = [jobs.submit(self.base, "wav", str(self.out), {}) for _ in range(6)]
+            try:
+                self.wait_until(lambda: all(jobs.JOBS[i]["status"] == "downloading" for i in ids[:3]))
+                for jid in ids[:3]:
+                    jobs.pause(jid, True)
+                self.wait_until(lambda: all(jobs.JOBS[i]["status"] == "downloading" for i in ids[3:]))
+                jobs.pause(ids[0], False)
+                self.assertEqual(jobs.public_jobs()[ids[0]]["status"], "queued")
+                jobs.cancel(ids[-1])
+                self.wait_until(lambda: jobs.public_jobs()[ids[0]]["status"] == "downloading")
+                jobs.pause(ids[1], False)
+                jobs.cancel(ids[1])
+                self.wait_until(lambda: ids[1] not in jobs.THREADS)
+            finally:
+                for jid in ids:
+                    jobs.cancel(jid)
+                release.set()
+                self.wait_until(lambda: not jobs.THREADS)
+
     def test_paused_process_can_resume_or_cancel(self):
         def download(jid, *args):
             jobs.update(jid, status="downloading")
@@ -837,6 +865,30 @@ class Offline(unittest.TestCase):
             self.assertFalse(app.load_settings()["notify"])
         with jobs.workspace(self.out, keep="abc-0") as folder:
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
+    def test_history_writes_coalesce_and_do_not_block_the_queue(self):
+        writing, release = threading.Event(), threading.Event()
+
+        def write(path, data):
+            writing.set()
+            release.wait(3)
+
+        with unittest.mock.patch.multiple(jobs, JOBS={}, _history=self.out / "history.json"), \
+                unittest.mock.patch.object(jobs.storage, "write_json", side_effect=write) as writes:
+            with jobs.LOCK:
+                for i in range(205):
+                    jobs.JOBS[str(i)] = dict(status="done", files=[], offers=[])
+                    jobs._schedule_history()
+            self.assertTrue(writing.wait(3))
+            try:
+                self.assertTrue(jobs.LOCK.acquire(timeout=0.3))
+                jobs.LOCK.release()
+                self.assertEqual(writes.call_count, 1)
+                self.assertEqual(list(writes.call_args.args[1]), [str(i) for i in range(5, 205)])
+            finally:
+                release.set()
+                with jobs._history_writer:
+                    pass
 
     def test_history_comes_back_and_can_be_retried_and_cleared(self):
         here = self.out / "support"
