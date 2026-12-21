@@ -1,5 +1,6 @@
 """The queue: one job per link or file."""
 import contextlib
+import itertools
 import os
 import re
 import shutil
@@ -9,7 +10,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from Foundation import NSURL, NSFileManager
@@ -37,7 +38,8 @@ changed = lambda: None  # noqa: E731 - the app sets this to hear when a job star
 SLOTS = 3
 _waiting = OrderedDict()  # job id -> arguments, or None for a suspended thread waiting to resume
 _workers = {}
-PHOTOS = ThreadPoolExecutor(max_workers=max(3, (os.cpu_count() or 6) // 2))  # a photo uses one core, so run more at once
+PHOTO_SLOTS = max(3, (os.cpu_count() or 6) // 2)
+PHOTOS = ThreadPoolExecutor(max_workers=PHOTO_SLOTS)
 ENCODER = threading.Lock()  # video encodes run one at a time; they share one hardware encoder
 
 
@@ -206,8 +208,12 @@ def retry(job_id, browser=None):
             return None
         r = job["request"]
     (_covers / f"{job_id}.jpg").unlink(missing_ok=True)
-    saved = [f for f in job["files"] if f.get("item") and Path(f["path"]).is_file()]
+    saved = _saved(job)
     return submit(_source(r), r["format"], r["dir"], r["opts"], r["everything"], browser, r.get("work"), saved)
+
+
+def _saved(job):
+    return [f for f in job["files"] if f.get("item") and Path(f["path"]).is_file()]
 
 
 def _source(request):
@@ -224,7 +230,8 @@ def accept(job_id, offer, browser=None):
         job["offers"] = [o for o in job["offers"] if o["id"] != offer]
         r = job["request"]
     opts = {**r["opts"], "surround": True} if offer == "surround" else r["opts"]
-    return submit(_source(r), r["format"], r["dir"], opts, r["everything"] or offer == "everything", browser)
+    saved = _saved(job) if offer == "everything" else None
+    return submit(_source(r), r["format"], r["dir"], opts, r["everything"] or offer == "everything", browser, saved=saved)
 
 
 def add_offer(job_id, offer, text, button):
@@ -521,9 +528,12 @@ def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
             "date": info.get("upload_date"), "comment": fetch.public_link(info.get("webpage_url") or url)}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
-    note = finish(job_id, src, media.probe(src), info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
     count = info.get("playlist_count") or 0
-    if count > 1:
+    offer_all = count > 1 and item is None
+    if offer_all:
+        item = fetch._item_key(info, info.get("webpage_url") or url)
+    note = finish(job_id, src, media.probe(src), info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
+    if offer_all:
         add_offer(job_id, "everything", f"This is the first of {count} in that link.", f"Save all {count}")
     return note
 
@@ -569,17 +579,34 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
 
 def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
     update(job_id, status="downloading")
-    found, note = fetch.images(url, tmp, everything, browser,
+    with LOCK:
+        saved = {f["item"] for f in JOBS[job_id]["files"]}
+    found, note = fetch.images(url, tmp, everything, browser, saved=saved,
                                on_count=lambda n, slow: update(job_id, note=f"{n} image{'s' * (n != 1)} so far" + (
                                    ". The site is limiting downloads, so this will take a while." if slow else "")))
     failed = []
-    for i, (src, name) in enumerate(found):
+    update(job_id, status="converting", progress=0)
+    for batch in itertools.batched(enumerate(found), PHOTO_SLOTS):
         tools.check()
-        update(job_id, status="converting", progress=100 * i / len(found))
+        # Only prepare conversions in parallel. Publish in gallery order so duplicate names stay deterministic.
+        parallel = fmt_id != "original" and len(batch) > 1
+        pending = []
         try:
-            save_image(job_id, src, name, fmt_id, out_dir, tmp, i)
-        except media.MediaError as e:
-            failed.append(str(e))
+            if parallel:
+                for i, (src, _, _) in batch:
+                    pending.append(tools.submit(PHOTOS, _prepare_image, job_id, src, fmt_id, tmp, i))
+            for index, (i, (src, name, item)) in enumerate(batch):
+                tools.check()
+                try:
+                    result = pending[index].result() if parallel else _prepare_image(job_id, src, fmt_id, tmp, i)
+                    _publish_image(job_id, name, out_dir, result, item)
+                except media.MediaError as e:
+                    failed.append(str(e))
+                update(job_id, progress=100 * (i + 1) / len(found))
+        finally:
+            for future in pending:
+                future.cancel()
+            wait(pending)  # All helpers must release their files before workspace cleanup.
     if failed and len(failed) == len(found):
         raise media.MediaError(failed[0])
     if note and note.startswith("Stopped at"):
@@ -738,6 +765,16 @@ def readable(src, tmp, i):
 
 
 def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed=None):
+    _publish_image(job_id, name, out_dir, _prepare_image(job_id, src, fmt_id, tmp, i, probed))
+
+
+def _publish_image(job_id, name, out_dir, result, item=None):
+    out, ext, specs, source = result
+    tools.check()
+    add_file(job_id, save_as(out, out_dir, safe_name(name), ext), specs, source, item)
+
+
+def _prepare_image(job_id, src, fmt_id, tmp, i, probed=None):
     original, as_served = src, fmt_id == "original"
     ext = FORMATS[fmt_id]["ext"] or original.suffix[1:].lower()
     out = tmp / f"out-{i}.{ext}"
@@ -774,7 +811,7 @@ def save_image(job_id, src, name, fmt_id, out_dir, tmp, i, probed=None):
                 raise media.MediaError("Couldn't read the converted image.")
             specs = media.describe(result, image=True)
     tools.check()
-    add_file(job_id, save_as(out, out_dir, safe_name(name), ext), specs, source)
     for used in (src, original):  # a big gallery shouldn't be on the disk twice
-        if used.is_relative_to(tmp):
+        if used != out and used.is_relative_to(tmp):
             used.unlink(missing_ok=True)
+    return out, ext, specs, source

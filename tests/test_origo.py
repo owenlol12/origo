@@ -698,6 +698,81 @@ class Offline(unittest.TestCase):
         self.assertEqual((len(capped["files"]), len(full["files"])), (fetch.GALLERY_LIMIT, 200))
         self.assertIn("Stopped at 50", capped["offers"][0]["text"])
 
+    def test_gallery_expansion_skips_saved_images_and_recovers_deleted_ones(self):
+        requested = []
+        run = tools.run
+
+        def album(cmd, line):
+            if cmd[0] != "gallery-dl":
+                return run(cmd, line)
+            folder = Path(cmd[cmd.index("-D") + 1])
+            folder.mkdir()
+            keys = set()
+            db = Path(cmd[cmd.index("--download-archive") + 1])
+            if db.exists():
+                with contextlib.closing(fetch.sqlite3.connect(db)) as con:
+                    keys = {row[0] for row in con.execute("SELECT entry FROM archive")}
+            for number in (range(51) if not keys else reversed(range(51))):
+                key = f"private-gallery-{number}"
+                if key in keys:
+                    continue
+                requested.append(number)
+                path = folder / f"{number}.jpg"
+                path.write_bytes((self.web / "photo.jpg").read_bytes())
+                line("ORIGO-K " + json.dumps(key))
+                if line(str(path)):
+                    break
+            return 0, []
+
+        with unittest.mock.patch.object(tools, "run", side_effect=album):
+            first = self.grab("page.html", "original")
+            jid = next(i for i, job in jobs.public_jobs().items() if job == first)
+            self.assertNotIn("private-gallery", json.dumps(first))
+            jobs.file_path(jid, 7).unlink()
+            more = jobs.accept(jid, "everything")
+            self.wait_until(lambda: jobs.JOBS[more]["status"] in jobs.ENDED and more not in jobs.THREADS)
+        self.assertEqual(requested, [*range(50), 50, 7])
+        self.assertEqual(len(jobs.JOBS[more]["files"]), 51)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {f"{i}.jpg" for i in range(51)})
+
+    def test_real_gallery_archive_recognises_successful_items(self):
+        with unittest.mock.patch.object(fetch, "direct_image", return_value=None), jobs.workspace(self.out) as tmp:
+            found, _ = fetch.images(self.base + "photo.jpg", tmp)
+            key = found[0][2]
+            self.assertTrue(key.startswith("g:"))
+            with jobs.workspace(self.out) as second:
+                skipped, _ = fetch.images(self.base + "photo.jpg", second, saved={key})
+                self.assertEqual(skipped, [])
+                self.assertFalse(list((second / "gallery").glob("*.jpg")))
+
+    def test_gallery_parallel_conversion_keeps_order_and_distinct_names(self):
+        def gallery(*args, **kwargs):
+            return [(self.web / "photo.jpg", "same", f"g:{i}") for i in range(8)], None
+
+        with unittest.mock.patch.object(fetch, "images", side_effect=gallery):
+            result = self.grab("page.html", "webp")
+        names = ["same.webp", *[f"same ({i}).webp" for i in range(2, 9)]]
+        self.assertEqual([f["name"] for f in result["files"]], names, result["error"])
+        self.assertEqual(len({(self.out / p).read_bytes() for p in names}), 1)
+
+    def test_playlist_expansion_skips_the_saved_track_after_a_reorder(self):
+        first, second = self.base + "clip.mp4", self.base + "surround.mp4"
+        source = self.web / "clip.mp4"
+        items = {fetch._item_key({}, url): url for url in (second, first)}
+
+        def download(url, *args, **kwargs):
+            return source, {"webpage_url": url, "playlist_count": 2, "title": Path(url).stem}
+
+        with unittest.mock.patch.object(fetch, "stream", side_effect=download) as stream:
+            job = self.grab("clip.mp4", "flac")
+            jid = next(i for i, j in jobs.public_jobs().items() if j == job)
+            with unittest.mock.patch.object(fetch, "list_items", return_value=items):
+                more = jobs.accept(jid, "everything")
+                self.wait_until(lambda: jobs.JOBS[more]["status"] in jobs.ENDED and more not in jobs.THREADS)
+            self.assertEqual([call.args[0] for call in stream.call_args_list], [first, second])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"clip.flac", "surround.flac"})
+        self.assertNotIn("everything", [o["id"] for o in jobs.JOBS[more]["offers"]])
+
     def test_covers(self):
         for name, fmt, has in (("clip.mp4", "mp4-h264", True), ("photo.jpg", "original", True), ("clip.mp4", "wav", False)):
             job = self.grab(name, fmt)

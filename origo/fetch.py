@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -182,29 +183,56 @@ def direct_image(url, tmp):
         return None
 
 
-def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: None):
-    """Download the images behind a link. Returns ([(file, name)], note)."""
+def _gallery_archive(tmp, saved):
+    """Seed gallery-dl's temporary archive only with items whose final output still exists."""
+    archive = tmp / "gallery.sqlite"
+    if saved:
+        db = sqlite3.connect(archive)
+        try:
+            with db:
+                db.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+                db.executemany("INSERT OR IGNORE INTO archive VALUES (?)",
+                               ((key[2:],) for key in saved if key.startswith("g:")))
+        finally:
+            db.close()
+    return archive
+
+
+def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: None, *, saved=()):
+    """Return ([(file, name, archive identity)], note). Only successful saves go into job history."""
     hit = direct_image(url, tmp)
     if hit:
-        return [hit], None
+        return [(*hit, None)], None
 
     # A Wikimedia file page also lists every old revision, newest first. Only the current one is wanted.
     single = re.search(r"//[^/]*wiki[^/]*/wiki/File:", url)
     limit = 1 if single else None if everything else GALLERY_LIMIT
     wanted = ", ".join(repr(e) for e in IMAGE_EXTS)
-    cmd = ["gallery-dl", "--config-ignore", "--no-colors", *_cookies(browser), "-D", str(tmp / "gallery"),
+    gallery = tmp / "gallery"
+    cmd = ["gallery-dl", "--config-ignore", "--no-colors", *_cookies(browser), "-D", str(gallery),
+           "--download-archive", str(_gallery_archive(tmp, saved)), "--Print", "file:ORIGO-K {_archive_key!j}",
            "--retries", "3", "--http-timeout", "30", "--filter", f"extension.lower() in ({wanted})"]
     paths = {}
+    key = None
 
     def line(text):
+        nonlocal key
+        if text.startswith("ORIGO-K "):
+            value = json.loads(text[8:])
+            key = "g:" + value if isinstance(value, str) and value else None
+            return False
         if "429" in text and "equest" in text:  # gallery-dl waits a minute or more, then carries on
             on_count(len(paths), True)
         path = Path(text.removeprefix("# "))
-        if not text.removeprefix("# ").startswith(str(tmp)) or not path.is_file():
+        if not path.is_relative_to(gallery) or ".." in path.parts or not path.is_file():
             return None
-        if path not in paths:
-            paths[path] = None
+        if not key:  # Older extractors without an archive ID. Never skip by ordinal or filename alone.
+            with path.open("rb") as file:
+                key = "file:" + path.name + ":" + hashlib.file_digest(file, "sha256").hexdigest()
+        if path not in paths and key not in saved:
+            paths[path] = key
             on_count(len(paths), False)
+        key = None
         # gallery-dl's own --range restarts for every album behind a link, so count here instead.
         return bool(limit) and len(paths) >= limit
     code, log = tools.run([*cmd, "--", url], line)
@@ -214,7 +242,9 @@ def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: No
             note = f"Stopped at {limit} images."
         elif code and not single:
             note = "Some images couldn't be downloaded."
-        return [(p, p.stem) for p in paths], note
+        return [(p, p.stem, key) for p, key in paths.items()], note
+    if saved and not code:
+        return [], "All available images are already saved."
     if code and not code & 64:  # 64 means gallery-dl doesn't know the site
         raise MediaError(friendly(log, browser=browser))
 
@@ -226,6 +256,6 @@ def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: No
     cover = next((p for p in tmp.glob("cover.*") if _is_image(p)), None)
     if cover:
         title = next((x[8:] for x in log if x.startswith("ORIGO-T ")), "cover")
-        return [(cover, title)], "This is a video page, so Origo saved its cover image."
+        return [(cover, title, None)], "This is a video page, so Origo saved its cover image."
     why = friendly(log, browser=browser)
     raise MediaError(why if why.startswith(("Can't reach", "This site wants")) else "Couldn't find an image at that link.")

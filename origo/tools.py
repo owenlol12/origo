@@ -7,13 +7,29 @@ import threading
 
 _lock = threading.Lock()
 _resume = threading.Condition(_lock)
-_running = {}     # thread id -> its processes. A job has one thread, but making artwork overlaps a download.
+_running = {}     # Each job owns all its processes, including those launched by conversion workers.
+_worker = threading.local()
 _stopped = set()  # thread ids whose job was cancelled
 _paused = set()
 
 
 class Stopped(Exception):
     """The user cancelled this job."""
+
+
+def submit(pool, task, *args):
+    """Group a helper's processes with the caller. The caller must join helpers before releasing its job."""
+    owner = threading.get_ident()
+
+    def child():
+        _worker.owner = owner
+        try:
+            check()
+            return task(*args)
+        finally:
+            del _worker.owner
+
+    return pool.submit(child)
 
 
 def _kill(proc):
@@ -26,7 +42,7 @@ def run(cmd, on_line=lambda line: None):
 
     Returns (exit code, lines that on_line didn't use). Raises Stopped if the job was cancelled.
     """
-    me, rest = threading.get_ident(), []
+    me, rest = getattr(_worker, "owner", threading.get_ident()), []
     with _resume:
         _resume.wait_for(lambda: me not in _paused)
         if me in _stopped:
@@ -56,7 +72,7 @@ def run(cmd, on_line=lambda line: None):
 
 def check():
     """Also pause direct downloads between reads, when there is no child to suspend."""
-    me = threading.get_ident()
+    me = getattr(_worker, "owner", threading.get_ident())
     if me in _paused:
         with _resume:
             _resume.wait_for(lambda: me not in _paused)
