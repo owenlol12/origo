@@ -132,6 +132,41 @@ class Offline(unittest.TestCase):
         for depth in (16, 24):
             self.assertEqual(media.bits(media.probe(self.saved("clip.mp4", "flac", depth=str(depth)))["audio"]), depth)
 
+    def test_pcm_input_probe_checks_size_and_valid_bits(self):
+        for depth in (16, 24):
+            src = self.out / f"short-{depth}.wav"
+            ff("-f", "lavfi", "-i", "sine=r=48000:d=1", "-ac", "2", "-c:a", f"pcm_s{depth}le", str(src))
+            reference = media.probe(src)
+            with unittest.mock.patch.object(media, "probe", wraps=media.probe) as slow:
+                info = media.probe_input(src)
+                slow.assert_not_called()
+                self.assertEqual(media.describe(info), media.describe(reference))
+                self.assertEqual(media.duration(info), 1)
+                data = bytearray(src.read_bytes())
+                if depth == 24:
+                    data[38] = 20  # 20 valid bits in a 24-bit container
+                else:
+                    del data[-20:]
+                src.write_bytes(data)
+                media.probe_input(src)
+                slow.assert_called_once_with(src)
+
+    def test_h264_hardware_failure_retries_with_x264(self):
+        src, dst = self.web / "clip.mp4", self.out / "fallback.mp4"
+        info = media.probe(src)
+        info["video"]["codec_name"] = "vp9"  # force an encode
+        run = tools.run
+
+        def encode(cmd, line):
+            if "h264_videotoolbox" in cmd:
+                return 1, ["[h264_videotoolbox] cannot create compression session"]
+            return run(cmd, line)
+
+        with unittest.mock.patch.dict("os.environ", ORIGO_H264_ENCODER=""), unittest.mock.patch.object(tools, "run", side_effect=encode) as calls:
+            output = media.convert("mp4-h264", src, dst, info)
+        self.assertEqual(output["video"]["codec_name"], "h264")
+        self.assertEqual([c.args[0][c.args[0].index("-c:v") + 1] for c in calls.call_args_list], ["h264_videotoolbox", "libx264"])
+
     def test_resolution(self):
         ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=1", "-c:v", "libx264", str(self.web / "wide.mp4"))
         ff("-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=1", "-c:v", "libx264", str(self.web / "tall.mp4"))
@@ -924,7 +959,8 @@ class Offline(unittest.TestCase):
             fmt("hd-h264", vcodec="avc1.64002A", acodec="none", width=1920, height=1080, tbr=3000),
             fmt("uhd-vp9", vcodec="vp9", acodec="none", width=3840, height=2160, tbr=18000),
             fmt("uhd-av1", vcodec="av01.0.13M.08", acodec="none", width=3840, height=2160, tbr=8000)]}))
-        want = {"mp4-h264": "uhd-vp9+stereo-aac", "mp4-h264 1080": "hd-h264+stereo-aac", "mp4-av1": "uhd-av1+stereo-aac", "mp4-h265": "uhd-av1+stereo-aac",
+        want = {"mp4-h264": "uhd-vp9+stereo-aac", "mp4-h264 1080": "hd-h264+stereo-aac", "mp4-av1": "uhd-av1+stereo-aac", "mp4-h265": "uhd-vp9+stereo-aac",
+                "webm": "uhd-vp9+stereo-opus",
                 "mov-prores": "uhd-av1+stereo-opus", "wav": "stereo-opus", "m4a": "stereo-aac", "opus": "stereo-opus"}
         for f, ids in want.items():
             with self.subTest(f):
@@ -933,6 +969,11 @@ class Offline(unittest.TestCase):
                                     "--print", "format_id"], capture_output=True, text=True)
                 self.assertEqual(r.stdout.strip(), ids, r.stderr)
         data = json.loads(meta.read_text())
+        data["formats"].append(fmt("uhd-hevc", vcodec="hev1", acodec="none", width=3840, height=2160, tbr=12000))
+        meta.write_text(json.dumps(data))
+        selected = subprocess.check_output(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta),
+                                            "-f", selector("mp4-h265"), *order("mp4-h265"), "--print", "format_id"], text=True)
+        self.assertEqual(selected.strip(), "uhd-hevc+stereo-aac")
         data["formats"][2]["acodec"] = "opus"
         meta.write_text(json.dumps(data))
         for f, expected in (("m4a", "surround"), ("mp4-h264", "hd-h264+surround")):

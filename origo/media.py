@@ -1,8 +1,11 @@
 """Reading media files with ffprobe and converting them with ffmpeg."""
 import json
+import os
 import re
 import shutil
+import struct
 import subprocess
+import wave
 
 import objc
 import Quartz
@@ -20,6 +23,45 @@ PRORES_BITS_PER_PIXEL = 2.4  # Apple's ProRes 422 target: 147 Mbps at 1920x1080,
 
 class MediaError(Exception):
     """A problem worth showing to the user as written."""
+
+
+def probe_input(path):
+    """Read simple local PCM WAVs in process. Always use ffprobe for output verification."""
+    if path.suffix.lower() == ".wav":
+        try:
+            with path.open("rb") as source:
+                info = _pcm_header(source)
+            if info:
+                return info
+        except (OSError, EOFError, ValueError, OverflowError, wave.Error, struct.error):
+            pass
+    return probe(path)
+
+
+def _pcm_header(source):
+    # wave rounds non-byte depths up and ignores validBitsPerSample. Check those before trusting it.
+    head = source.read(48)
+    size = os.fstat(source.fileno()).st_size
+    if head[:4] != b"RIFF" or head[8:16] != b"WAVEfmt " or int.from_bytes(head[4:8], "little") + 8 != size:
+        return None
+    length, code, channels, rate, byte_rate, align, depth = struct.unpack_from("<IHHIIHH", head, 16)
+    if code == 0xfffe:
+        if length != 40 or int.from_bytes(head[38:40], "little") != depth:
+            return None
+    elif code != 1 or length not in (16, 18):
+        return None
+    if (depth not in (16, 24) or channels not in (1, 2) or not rate
+            or align != channels * (depth // 8) or byte_rate != rate * align):
+        return None
+    source.seek(0)
+    with wave.open(source) as wav:
+        frames = wav.getnframes()
+        if not frames or source.tell() + frames * align != size:
+            return None
+    duration = str(frames / rate)
+    audio = {"index": 0, "codec_name": f"pcm_s{depth}le", "sample_fmt": "s16" if depth == 16 else "s32",
+             "bits_per_sample": depth, "channels": channels, "sample_rate": str(rate), "duration": duration}
+    return {"video": None, "audio": audio, "format": {"format_name": "wav", "duration": duration}}
 
 
 def probe(path):
@@ -119,7 +161,7 @@ def copies_video(fmt_id, v, resolution=0):
             and not _needs_scaling(v, resolution) and not to_sdr(fmt_id, v))
 
 
-def _video_args(fmt_id, v, resolution):
+def _video_args(fmt_id, v, resolution, *, software=False):
     if copies_video(fmt_id, v, resolution):
         return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if fmt_id == "mp4-h265" else [])
     deep = any(x in v.get("pix_fmt", "") for x in ("10", "12", "16"))
@@ -127,7 +169,8 @@ def _video_args(fmt_id, v, resolution):
         "mov-prores": ["-c:v", "prores_videotoolbox", "-allow_sw", "1", "-profile:v", "standard", "-pix_fmt", "p210le"],
         "mp4-h265": ["-c:v", "hevc_videotoolbox", "-allow_sw", "1", "-q:v", "85", "-profile:v", "main10" if deep else "main",
                      "-pix_fmt", "p010le" if deep else "nv12", "-tag:v", "hvc1"],
-        "mp4-h264": ["-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p"],
+        "mp4-h264": (["-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p"] if software
+                     else ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-q:v", "75", "-pix_fmt", "nv12"]),
         "mp4-av1": ["-c:v", "libsvtav1", "-crf", "20", "-preset", "8", "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
         "webm": ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-cpu-used", "3",
                  "-pix_fmt", "yuv420p10le" if deep else "yuv420p"],
@@ -195,7 +238,7 @@ def _audio_args(fmt_id, a, opts):
     return args + (["-af", ",".join(chain)] if chain else [])
 
 
-def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=False):
+def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=False, software=False):
     """The ffmpeg command that turns a file into the chosen format. tags=None keeps the file's own tags."""
     f, v, a, opts = FORMATS[fmt_id], info["video"], info["audio"], opts or {}
     cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y", "-xerror", "-abort_on", "empty_output_stream"]
@@ -221,7 +264,7 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=Fa
                 "-map", "[gif]", "-c:v", "gif", "-loop", "0"]
     else:
         cmd += ["-map", f"0:{v['index']}", *(["-map", f"0:{a['index']}"] if a else []),
-                *_video_args(fmt_id, v, opts.get("resolution"))]
+                *_video_args(fmt_id, v, opts.get("resolution"), software=software)]
     if a and fmt_id != "gif":
         cmd += _audio_args(fmt_id, a, opts)
 
@@ -265,9 +308,14 @@ def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct
         if re.match(r"^\w+=", text):
             return False
 
+    software = os.environ.get("ORIGO_H264_ENCODER") == "libx264"
     for first_pass in ([True, False] if fmt_id == "gif" else [False]):
-        cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags, make_palette=first_pass)
+        cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags, make_palette=first_pass, software=software)
         code, log = tools.run(cmd, line)
+        if code and "h264_videotoolbox" in cmd and any("h264_videotoolbox" in x for x in log):
+            # Unsupported dimensions or an unavailable hardware session. Only the temporary file is overwritten.
+            tools.check()
+            code, log = tools.run(ffmpeg_args(fmt_id, src, dst, info, opts, tags, software=True), line)
         if any("partial file" in x.lower() for x in log):
             raise MediaError("The source file is incomplete. Try again with a complete copy.")
         if code:

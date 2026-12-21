@@ -15,7 +15,7 @@ AAC = "^(mp4a|aac)"
 OPUS = "^opus"
 
 FORMATS = {
-    "mp4-h265": dict(kind="video", name="MP4", codec="H.265", ext="mp4", video="hevc",
+    "mp4-h265": dict(kind="video", name="MP4", codec="H.265", ext="mp4", video="hevc", prefer="h265",
                      detail="Smaller files than H.264 at the same quality. Opens in QuickTime and Premiere."),
     "mp4-h264": dict(kind="video", name="MP4", codec="H.264", ext="mp4", video="h264", prefer="h264",
                      detail="The most compatible video format."),
@@ -23,7 +23,7 @@ FORMATS = {
                     detail="The smallest files. QuickTime can't play it on M1 and M2 Macs."),
     "mov-prores": dict(kind="video", name="MOV", codec="ProRes 422", ext="mov", video="prores",
                        detail="For editing. Very large files."),
-    "webm": dict(kind="video", name="WebM", codec="VP9", ext="webm", video="vp9", audio="opus",
+    "webm": dict(kind="video", name="WebM", codec="VP9", ext="webm", video="vp9", audio="opus", prefer="vp9.2",
                  detail="For websites. Slow to make. QuickTime can't play it."),
     "gif": dict(kind="video", name="GIF", codec="No sound", ext="gif", video="gif",
                 detail="For short clips. Much larger than the same clip as an MP4."),
@@ -126,10 +126,7 @@ def selector(fmt_id, surround=False):
 
 
 def order(fmt_id, resolution=0):
-    """How yt-dlp should rank video streams: resolution first, then H.264 if that's what is wanted.
-
-    Otherwise its own order applies (AV1, VP9, H.265, H.264), which puts the best source first.
-    """
+    """Prefer a copyable codec only after size, frame rate and dynamic range. AV1 already ranks first."""
     f = FORMATS[fmt_id]
     if f["kind"] != "video":
         return []

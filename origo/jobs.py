@@ -550,7 +550,7 @@ def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
         if ext in ("heic", "heif") and fmt_id == "heic":
             return update(job_id, note="It's already in that format, so there was nothing to convert.")
         return save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0)
-    probed = media.probe_image(src) if want == "image" else media.probe(src)
+    probed = media.probe_image(src) if want == "image" else media.probe_input(src)
     if not probed["video"] and (want == "image" or not probed["audio"]):
         raise media.MediaError("Origo can't read that file.")
     if media.already(fmt_id, src, probed, opts):
