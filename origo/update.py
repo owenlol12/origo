@@ -3,27 +3,35 @@
 Homebrew fetches each new version over HTTPS, checks it against the checksum in its formula, and installs it.
 Sites change often, so a current yt-dlp matters more than anything else here.
 """
-import contextlib
 import json
 import os
+import plistlib
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
+from AppKit import NSRunningApplication
+
 from . import __version__, jobs
 
+BUNDLE_ID = "io.github.owenlol12.origo"
 TAP = "owenlol12/origo"
 ORIGO = f"{TAP}/origo"
 TOOLS = ("yt-dlp", "gallery-dl")
 EVERY = 24 * 3600
+MODES = ("auto", "suggest", "manual")
 ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1",
        "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1", "HOMEBREW_NO_COLOR": "1", "HOMEBREW_NO_EMOJI": "1"}
 
 _busy = threading.Lock()
-state = {"status": "idle", "text": "", "available": [], "restart": False, "version": __version__, "tools": {},
-         "published": True}
+_wake = threading.Event()
+_stopping = threading.Event()
+state = {"status": "idle", "text": "", "available": [], "restart": "", "version": __version__, "tools": {},
+         "published": True, "checked": 0}
 
 
 class UpdateError(Exception):
@@ -54,6 +62,49 @@ def installed():
     return found
 
 
+def _published(keg):
+    """A stable Origo from the public tap. A local build can have the very same name and version."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:_\d+)?", keg.name):
+        return False
+    try:
+        receipt = json.loads((keg / "INSTALL_RECEIPT.json").read_bytes())
+        return receipt["source"]["tap"] == TAP
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def running_keg():
+    """Find the running executable independently of Homebrew's changing opt link."""
+    exe = Path(sys.executable).resolve()
+    if exe.parts[-4:] != ("Origo.app", "Contents", "MacOS", "Origo"):
+        return None
+    keg = exe.parents[3]
+    if keg.parts[-3:-1] == ("Cellar", "origo") and _published(keg):
+        return keg
+    return None
+
+
+def _linked(keg):
+    return (keg.parents[2] / "opt" / "origo").resolve()
+
+
+def _verify(keg, expected):
+    """Check the linked replacement before offering a restart or cleaning up an older copy."""
+    target = _linked(keg)
+    app = target / "Origo.app"
+    if target.parent != keg.parent or target.name != expected or not _published(target):
+        raise UpdateError("Homebrew hasn't linked the expected version of Origo.")
+    info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+    if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != BUNDLE_ID
+            or info.get("CFBundleShortVersionString") != expected.split("_")[0]
+            or not os.access(app / "Contents" / "MacOS" / "Origo", os.X_OK)):
+        raise UpdateError("The installed app doesn't match the update.")
+    if subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
+                      capture_output=True, timeout=60).returncode:
+        raise UpdateError("The new copy of Origo failed its signature check.")
+    return app
+
+
 def outdated(names):
     """Ask only about our installed formulae. Named 'brew outdated' returns a failure when updates exist."""
     wanted = [ORIGO if name == "origo" else name for name in names]
@@ -68,47 +119,84 @@ def outdated(names):
     return updates
 
 
-def check(install):
+def check(install, save=None, *, scheduled=False):
     """Look for new versions and, if asked, install them once nothing is running."""
-    if not _busy.acquire(blocking=False):
+    if state["restart"] or _stopping.is_set() or not _busy.acquire(blocking=False):
         return
     try:
         state.update(status="checking", text="Checking for updates…")
-        brew("update", "--quiet")
+        # An explicit install still rechecks the formulae and pins, but needn't fetch the same tap twice.
+        if not (install and state["available"] and 0 <= time.time() - state["checked"] < 300):
+            brew("update", "--quiet")
+        if _stopping.is_set():
+            return
         have = installed()
-        # A copy built with packaging/install.sh has nowhere to get a new Origo from, only new downloaders.
-        state["published"] = (Path(brew("--repository", TAP).strip()) / ".git").exists()
-        if not state["published"]:
+        keg = running_keg()
+        state["published"] = keg is not None
+        if not keg:
             have.pop("origo", None)
+        elif (linked := _linked(keg)) != keg:
+            # Homebrew may already have upgraded the app outside this process.
+            _verify(keg, linked.name)
+            state.update(restart=linked.name, available=[])
+            state.update(status="idle", text=_summary())
+            return
+        offered = state["available"]
         new = outdated(have)
         state.update(available=new, tools={k: v for k, v in have.items() if k != "origo"})
-        if new and install:
-            _install(new)
-        state.update(status="idle", text=_summary(), checked=time.time())
-    except (UpdateError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        # If the set of offered packages changed, let the user review the new list first.
+        if new and install and (scheduled or not offered or offered == new):
+            _install(new, keg, scheduled)
+        state.update(status="idle", text=_summary())
+        if not (_stopping.is_set() or scheduled and _wake.is_set()):
+            state["checked"] = time.time()
+            if save:
+                save({"updateChecked": state["checked"], "updateAvailable": state["available"]})
+    except (UpdateError, OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException, subprocess.TimeoutExpired) as e:
         state.update(status="error", text=f"Couldn't update. {e}"[:300])
     finally:
         jobs.READY.set()
         _busy.release()
 
 
-def _install(new):
+def _install(new, keg, scheduled):
     names = [n["name"] for n in new]
     state.update(status="updating", text="Waiting for the current jobs to finish…")
-    jobs.pause_when_idle()
+    jobs.pause_when_idle(_wake if scheduled else _stopping)
+    if _stopping.is_set() or scheduled and _wake.is_set():
+        return
     state.update(text=f"Installing {_list(new)}…")
     brew("upgrade", "--formula", *(ORIGO if n == "origo" else n for n in names))
+    if "origo" in names:
+        version = next(n["version"] for n in new if n["name"] == "origo")
+        _verify(keg, version)
+        state.update(restart=version, available=[])
     tools = [n for n in names if n != "origo"]
     if tools:
-        brew("cleanup", *tools)  # the old Origo stays until the next launch, because it's the one running
-    state.update(available=[], tools={k: v for k, v in installed().items() if k != "origo"},
-                 restart=state["restart"] or "origo" in names)
+        brew("cleanup", *tools)
+    state.update(available=[], tools={k: v for k, v in installed().items() if k != "origo"})
 
 
 def tidy():
-    """Remove older versions of Origo that an update left behind."""
-    with contextlib.suppress(UpdateError, OSError, subprocess.TimeoutExpired):
-        brew("cleanup", "origo")
+    """Only the successfully opened, linked app may retire its predecessor."""
+    keg = running_keg()
+    if not keg or _linked(keg) != keg or keg.name.split("_")[0] != __version__:
+        return
+    others = [p for p in keg.parent.iterdir() if p != keg and p.is_dir()]
+    if not others or not all(_published(p) for p in others):
+        return
+    _verify(keg, keg.name)
+    copies = NSRunningApplication.runningApplicationsWithBundleIdentifier_(BUNDLE_ID)
+    if not _stopping.is_set() and all(app.processIdentifier() == os.getpid() for app in copies):
+        brew("cleanup", ORIGO)
+
+
+def restart_target():
+    if not state["restart"] or not (keg := running_keg()):
+        raise UpdateError("There's no update ready to open.")
+    if jobs.active():
+        raise UpdateError("Wait for the current jobs to finish before restarting.")
+    return _verify(keg, state["restart"])
 
 
 def _list(new):
@@ -116,20 +204,50 @@ def _list(new):
 
 
 def _summary():
+    if state["restart"]:
+        return f"Origo {state['restart']} is ready to open."
     if state["available"]:
         return f"{_list(state['available'])} available."
-    if state["restart"]:
-        return "Restart Origo to finish updating."
     return "Everything is up to date." if state["published"] else "The downloaders are up to date."
 
 
-def keep_current(settings, save_checked):
-    """Check once a day while Origo is open. settings() is read each time, so a change applies at once."""
-    tidy()
-    while True:
+def restore(settings):
+    """Keep an offer visible across launches. Install always asks Homebrew for fresh candidates."""
+    state["checked"] = settings["updateChecked"]
+    offer = settings.get("updateAvailable")
+    if (settings["updateMode"] == "suggest" and isinstance(offer, list) and offer
+            and all(isinstance(n, dict) and n.get("name") in ("origo", *TOOLS)
+                    and isinstance(n.get("version"), str) for n in offer)):
+        state.update(available=offer, text=f"{_list(offer)} available.")
+
+
+def settings_changed():
+    """Interrupt both the daily timer and any scheduled install waiting for the queue."""
+    with jobs.FINISHED:
+        _wake.set()
+        jobs.FINISHED.notify_all()
+
+
+def stop():
+    _stopping.set()
+    settings_changed()
+
+
+def keep_current(settings, save):
+    """Run only while Origo is open. A failed check retries in half an hour."""
+    with _busy:
+        try:
+            tidy()
+        except (UpdateError, OSError, ValueError, plistlib.InvalidFileException, subprocess.TimeoutExpired) as e:
+            state.update(status="error", text=f"Couldn't clean up the previous version. {e}"[:300])
+    while not _stopping.is_set() and not state["restart"]:
+        _wake.clear()
         s = settings()
-        if s["autoUpdate"] and time.time() - s.get("updateChecked", 0) > EVERY:
-            check(install=True)
-            if state["status"] == "idle":
-                save_checked(time.time())
-        time.sleep(1800)
+        if s["updateMode"] == "manual":
+            _wake.wait()
+            continue
+        age = time.time() - s["updateChecked"]
+        if not 0 <= age < EVERY:
+            check(s["updateMode"] == "auto", save, scheduled=True)
+            age = 0
+        _wake.wait(min(1800, EVERY - age))

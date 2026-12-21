@@ -76,3 +76,60 @@ test('moving originals needs a new opt-in and then reaches Python', async () => 
   toggle.onchange({ target: toggle });
   assert.equal((await submit()).trash, true);
 });
+
+test('suggest updates offers a choice, Later dismisses only this check, and restart is explicit', async () => {
+  const { api, run, node } = form(), checks = [];
+  const state = { version: '1.1.0', checked: 1234, status: 'idle', tools: {}, restart: '',
+    available: [{ name: 'origo', version: '1.2.0' }], text: 'Origo 1.2.0 available.' };
+  api.update_state = async () => state;
+  api.check_updates = async (install) => checks.push(install);
+  api.restart = async () => checks.push('restart');
+  run("settings.updateMode = 'suggest'");
+  await run('showUpdates()');
+  assert.equal(node('#notice').hidden, false);
+  assert.equal(node('#noticeText').textContent, state.text);
+  assert.equal(node('#updateAction').textContent, 'Update now');
+  assert.match(node('#lastCheck').textContent, /^Last checked /);
+  node('#later').onclick();
+  await run('showUpdates()');
+  assert.equal(node('#notice').hidden, true);
+  assert.equal(node('#updateButton').textContent, 'Update now');
+  state.checked += 86400;
+  await run('showUpdates()');
+  assert.equal(node('#notice').hidden, false);
+  assert.deepEqual(checks, []);
+  await node('#updateAction').onclick();
+  assert.deepEqual(checks, [true]);
+  state.status = 'updating';
+  await run('showUpdates()');
+  assert.equal(node('#notice').hidden, false);
+  assert.equal(node('#updateAction').hidden, true);
+  assert.equal(node('#later').hidden, true);
+  assert.equal(node('#updateButton').disabled, true);
+  Object.assign(state, { status: 'idle', available: [], restart: '1.2.0', text: 'Origo 1.2.0 is ready to open.' });
+  await run('showUpdates()');
+  assert.equal(node('#updateAction').textContent, 'Restart now');
+  assert.equal(node('#updateAction').hidden, false);
+  assert.deepEqual(checks, [true]);
+  await node('#updateAction').onclick();
+  assert.deepEqual(checks, [true, 'restart']);
+});
+
+test('the mode selector saves each choice and checks respect the selected mode', async () => {
+  const { api, node } = form(), checks = [], modes = [];
+  api.save = async (change) => {
+    modes.push(change.updateMode);
+    return { ...change, outDir: '/test', appearance: 'system' };
+  };
+  api.update_state = async () => ({ status: 'idle', version: '1.1.0', available: [], tools: {} });
+  api.check_updates = async (install) => checks.push(install);
+  for (const value of ['manual', 'suggest', 'auto']) {
+    await node('#updateMode').onchange({ target: { value } });
+    assert.equal(node('#updateMode').value, value);
+    assert.ok(node('#updateHelp').textContent);
+    assert.equal(node('#updateButton').textContent, 'Check now');
+    await node('#updateButton').onclick();
+  }
+  assert.deepEqual(modes, ['manual', 'suggest', 'auto']);
+  assert.deepEqual(checks, [false, false, true]);
+});

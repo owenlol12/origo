@@ -85,7 +85,12 @@ addEventListener('resize', () => settleAll(true));
 
 // ---------- settings ----------
 let settings = {}, home = '';
-const switches = ['askEachTime', 'notify', 'autoUpdate'];
+const switches = ['askEachTime', 'notify'];
+const updateHelp = {
+  auto: 'Checks daily while open. Installs after jobs finish.',
+  suggest: 'Checks daily while open. You choose when to install.',
+  manual: 'Checks only when you ask.',
+};
 function showSettings(s) {
   settings = s;
   const path = s.outDir.startsWith(home + '/') ? '~' + s.outDir.slice(home.length) : s.outDir;
@@ -93,6 +98,8 @@ function showSettings(s) {
   $('#folderName').title = s.askEachTime ? '' : s.outDir;
   $('#folderPath').textContent = path;
   for (const id of switches) $('#' + id).checked = s[id];
+  $('#updateMode').value = s.updateMode;
+  $('#updateHelp').textContent = updateHelp[s.updateMode];
   $('#browser').value = s.browser;
   $(`input[name=appearance][value=${s.appearance}]`).checked = true;
   settle($('#appearance'));
@@ -107,6 +114,15 @@ $('#change').onclick = $('#changeToo').onclick = async () => {
 };
 for (const id of switches) $('#' + id).onchange = (e) => save({ [id]: e.target.checked });
 $('#browser').onchange = (e) => save({ browser: e.target.value });
+$('#updateMode').onchange = async (e) => {
+  const mode = $('#updateMode');
+  mode.disabled = true;
+  try {
+    showSettings(await api().save({ updateMode: e.target.value }));
+    await showUpdates();
+  } catch (err) { mode.value = settings.updateMode; fail(err); }
+  finally { mode.disabled = false; }
+};
 $('#appearance').onchange = () => save({ appearance: picked('appearance') });
 
 function openSettings(open) {
@@ -120,22 +136,34 @@ addEventListener('keydown', (e) => {
 });
 
 // ---------- updates ----------
-let updateTimer, updates = {};
+let updateTimer, updates = { available: [] }, dismissed;
+const noticeKey = (u) => u.restart || u.checked;
 async function showUpdates() {
   clearTimeout(updateTimer);
   try {
     const u = updates = await api().update_state(), busy = u.status === 'checking' || u.status === 'updating';
     $('#updateText').textContent = u.text || `Origo ${u.version}`;
     $('#versions').textContent = [u.text && `Origo ${u.version}`, ...Object.entries(u.tools).map((t) => t.join(' '))].filter(Boolean).join(', ');
-    $('#updateButton').textContent = u.restart ? 'Restart' : u.available.length ? 'Install' : 'Check now';
+    const date = new Date(u.checked * 1000);
+    $('#lastCheck').textContent = u.checked ? 'Last checked ' + date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const action = u.restart ? 'Restart now' : u.available.length ? 'Update now' : 'Check now';
+    $('#updateButton').textContent = $('#updateAction').textContent = action;
     $('#updateButton').disabled = busy; $('#updateButton').hidden = busy;
-    $('#notice').hidden = !u.restart;
-    updateTimer = setTimeout(showUpdates, busy ? 700 : 60000);
+    const offer = u.restart || (settings.updateMode === 'suggest' && u.available.length);
+    $('#notice').hidden = u.status !== 'updating' && (busy || !offer || dismissed === noticeKey(u));
+    $('#updateAction').hidden = $('#later').hidden = busy;
+    $('#noticeText').textContent = u.text;
+    const starting = !u.checked && !u.text && settings.updateMode !== 'manual';
+    updateTimer = setTimeout(showUpdates, busy || starting ? 700 : 60000);
   } catch (err) { fail(err); }
 }
-const checkUpdates = (install) => api().check_updates(install).then(() => setTimeout(showUpdates, 150)).catch(fail);
-$('#updateButton').onclick = () => updates.restart ? api().restart().catch(fail) : checkUpdates(settings.autoUpdate || !!updates.available.length);
-$('#notice button').onclick = () => api().restart().catch(fail);
+function checkUpdates(install) {
+  dismissed = undefined;
+  return api().check_updates(install).then(() => setTimeout(showUpdates, 150)).catch(fail);
+}
+$('#updateButton').onclick = $('#updateAction').onclick = () => updates.restart
+  ? api().restart().catch(fail) : checkUpdates(!!updates.available.length || settings.updateMode === 'auto');
+$('#later').onclick = () => { dismissed = noticeKey(updates); $('#notice').hidden = true; };
 
 // ---------- files to convert ----------
 let files = []; // { path, name }
@@ -335,7 +363,7 @@ addEventListener('visibilitychange', () => { if (!document.hidden && started) po
 // The toolbar and the menus, from app.py.
 function command(name) {
   if (name === 'settings') openSettings($('#settings').hidden);
-  if (name === 'check_updates') { openSettings(true); checkUpdates(settings.autoUpdate); }
+  if (name === 'check_updates') { openSettings(true); checkUpdates(settings.updateMode === 'auto'); }
   if (name === 'clear') { openSettings(false); clearFinished(); }
   if (name === 'links') { setMode('links'); links.focus(); }
   if (name === 'files') { setMode('files'); $('#choose').click(); }

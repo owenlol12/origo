@@ -192,13 +192,14 @@ def ask_to_stop(count):
     return alert.runModal() == AppKit.NSAlertSecondButtonReturn
 
 
-def reopen_after_quit(pid):
-    """Start Origo again once this process has gone, so the new version is the one that opens."""
-    app = AppKit.NSBundle.mainBundle().bundlePath()
-    stable = "/opt/homebrew/opt/origo/Origo.app" if "/Cellar/origo/" in app or "/opt/origo/" in app else app
-    subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep .2; done; open "$2"', "sh", str(pid), stable],
-                     start_new_session=True)
+def quit_app():
     on_main(lambda: AppKit.NSApp.terminate_(None))
+
+
+def reopen_after_quit(pid, app):
+    """Only after the window agrees to close, reopen the verified replacement."""
+    subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep .2; done; /usr/bin/open "$2"',
+                      "sh", str(pid), str(app)], start_new_session=True)
 
 
 def choose_files():

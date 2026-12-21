@@ -50,7 +50,11 @@
 <main>
   <section id="saved" aria-labelledby="savedTitle">
     <header><h1 id="savedTitle">Saved</h1><input type="search" id="search" placeholder="Search" aria-label="Search saved files" hidden></header>
-    <p class="notice" id="notice" hidden><span>Origo was updated.</span><button type="button" class="pill" data-restart>Restart</button></p>
+    <div class="notice" id="notice" hidden>
+      <span id="noticeText" role="status"></span>
+      <button type="button" class="pill" id="later">Later</button>
+      <button type="button" class="pill" id="updateAction">Update now</button>
+    </div>
     <div class="panel">
     <div class="empty" id="empty"><b>Nothing saved yet</b><span>Paste a link, or drop files here to convert them.</span></div>
     <ul id="jobs"></ul>
@@ -75,9 +79,13 @@
         <label class="row"><span>Notify me when everything is finished</span><input type="checkbox" class="switch" id="notify"></label>
       </div>
       <div class="group">
-        <label class="row"><span>Update automatically<small>Checks once a day, and waits for running jobs to finish</small></span>
-          <input type="checkbox" class="switch" id="autoUpdate"></label>
-        <div class="row"><span><span id="updateText" role="status"></span><small id="versions"></small></span>
+        <label class="row"><span>Updates<small id="updateHelp"></small></span>
+          <span class="select"><select id="updateMode" aria-label="Updates" aria-describedby="updateHelp">
+            <option value="auto">Auto-update</option>
+            <option value="suggest">Suggest updates</option>
+            <option value="manual">Manual</option>
+          </select></span></label>
+        <div class="row"><span><span id="updateText" role="status"></span><small id="versions"></small><small id="lastCheck"></small></span>
           <button type="button" class="pill" id="updateButton">Check now</button></div>
       </div>
       <div class="group">

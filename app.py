@@ -27,7 +27,7 @@ UI = Path(__file__).resolve().parent / "ui"
 SETTINGS_FILE = Path(os.environ.get(
     "ORIGO_SETTINGS", Path.home() / "Library" / "Application Support" / "Origo" / "settings.json"))
 DEFAULT_OUT = Path.home() / "Downloads"
-SWITCHES = ("askEachTime", "notify", "autoUpdate")
+SWITCHES = ("askEachTime", "notify")
 TOOLS = ("yt-dlp", "gallery-dl", "ffmpeg", "cwebp")
 MAX_LINKS = 200
 SAVING = threading.Lock()
@@ -40,6 +40,12 @@ def load_settings():
          "notify": True, "autoUpdate": True, "updateChecked": 0}
     with contextlib.suppress(OSError, ValueError):  # none yet, or unreadable
         s.update(storage.read_json(SETTINGS_FILE))
+    # Keep the choice made in 1.1, including an explicit opt-out.
+    s.setdefault("updateMode", "auto" if s["autoUpdate"] else "manual")
+    if s["updateMode"] not in update.MODES:
+        s["updateMode"] = "manual"
+    if not isinstance(s["updateChecked"], (int, float)):
+        s["updateChecked"] = 0
     return s
 
 
@@ -57,8 +63,11 @@ def _save_settings(change):
             s[key] = bool(change[key])
     if change.get("appearance") in ("system", "light", "dark"):
         s["appearance"] = change["appearance"]
+    if change.get("updateMode") in update.MODES and s["updateMode"] != change["updateMode"]:
+        s.update(updateMode=change["updateMode"], autoUpdate=change["updateMode"] == "auto",
+                 updateChecked=0, updateAvailable=[])
     if "updateChecked" in change:
-        s["updateChecked"] = change["updateChecked"]
+        s.update(updateChecked=change["updateChecked"], updateAvailable=change.get("updateAvailable", []))
     if "browser" in change:
         s["browser"] = change["browser"] if change["browser"] in BROWSERS else ""
     if isinstance(change.get("choices"), dict):
@@ -149,6 +158,7 @@ class Api:
     def __init__(self):
         self._window = None
         self._waiting = []  # files opened with Origo before the page was ready
+        self._restart = None
 
     def begin(self):
         files, self._waiting = as_files(self._waiting), None
@@ -186,18 +196,21 @@ class Api:
 
     def save(self, change):
         s = save_settings(change)
+        if "updateMode" in change:
+            update.settings_changed()
         if "appearance" in change:
             mac.set_appearance(s["appearance"])
         return s
 
     def update_state(self):
-        return {k: v for k, v in update.state.items() if k != "checked"}
+        return dict(update.state)
 
     def check_updates(self, install):
-        threading.Thread(target=update.check, args=(bool(install),), daemon=True).start()
+        threading.Thread(target=update.check, args=(bool(install), save_settings), daemon=True).start()
 
     def restart(self):
-        mac.reopen_after_quit(os.getpid())
+        self._restart = update.restart_target()
+        mac.quit_app()
 
     def pick_folder(self):
         start = load_settings()["outDir"]
@@ -232,10 +245,16 @@ class App:
         self.window.events.closing += self.closing
         self.window.events.loaded += self.loaded
         self.counted = set()  # finished jobs the user has already been told about
+        self.updater = threading.Thread(target=update.keep_current, args=(load_settings, save_settings), daemon=True)
 
     def loaded(self):
-        mac.on_main(mac.dress, self.window, self.command)
+        mac.on_main(self.show)
         self.window.dom.document.events.drop += DOMEventHandler(self.dropped, prevent_default=True)
+
+    def show(self):
+        mac.dress(self.window, self.command)
+        if self.updater.ident is None:
+            self.updater.start()
 
     def command(self, name):
         """A toolbar button or menu item. Most belong to the page, which knows what's on screen."""
@@ -278,8 +297,13 @@ class App:
         """Runs before the window closes or the app quits. Returning False keeps Origo open."""
         n = jobs.active()
         if n and not mac.ask_to_stop(n):
+            self.api._restart = None
             return False
+        update.stop()
         jobs.shut_down()
+        if self.api._restart:
+            mac.reopen_after_quit(os.getpid(), self.api._restart)
+            self.api._restart = None
 
     def run(self):
         settings = load_settings()
@@ -288,8 +312,7 @@ class App:
         jobs.changed = self.jobs_changed
         mac.accept_files(self.opened)
         mac.set_appearance(settings["appearance"])
-        threading.Thread(target=update.keep_current, daemon=True,
-                         args=(load_settings, lambda t: save_settings({"updateChecked": t}))).start()
+        update.restore(settings)
         webview.start()
 
 
@@ -303,6 +326,7 @@ def stop_when_told():
     def wait():
         while told.recv(1) != bytes([signal.SIGTERM]):
             pass
+        update.stop()
         jobs.shut_down()
         os._exit(0)
     stop_when_told.sockets = told, tell  # kept open

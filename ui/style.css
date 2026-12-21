@@ -114,7 +114,9 @@ h1 { flex: 1; font-size: 15px; line-height: 20px; font-weight: 600; }
 .pill { flex: none; height: 28px; padding: 0 12px; border-radius: 99px; background: var(--fill); font-weight: 500; white-space: nowrap; transition: scale .12s; }
 .pill:hover { background: var(--line); }
 .pill:active { scale: .96; }
-.notice { flex: none; margin: 0 var(--gap) var(--gap) 0; padding: 8px 8px 8px 16px; border-radius: 22px; background: var(--panel); display: flex; align-items: center; justify-content: space-between; }
+.notice { flex: none; margin: 0 var(--gap) var(--gap) 0; padding: 8px 8px 8px 16px; border-radius: 22px; background: var(--panel); display: flex; align-items: center; gap: 8px; }
+#noticeText { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#later { background: transparent; }
 .empty { height: 100%; display: grid; place-content: center; text-align: center; gap: 4px; padding: 12px; color: var(--soft); }
 .empty b { color: var(--ink); font-size: 15px; line-height: 20px; font-weight: 600; }
 .panel, .group { border-radius: 8px; background: var(--panel); box-shadow: inset 0 0 0 .5px var(--edge); }

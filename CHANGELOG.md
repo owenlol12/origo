@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Suggest updates** checks daily while Origo is open and lets you choose **Update now** or **Later**.
+  Settings also shows the last check time. Previous automatic and manual preferences carry over.
+
+### Changed
+
+- Origo verifies the Homebrew replacement before offering a restart. It removes older copies after
+  the new app opens and other copies have quit. Restart waits for active jobs to finish.
+- Changing the update mode or quitting cancels an automatic installation that's still waiting for jobs.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

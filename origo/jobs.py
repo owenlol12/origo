@@ -393,11 +393,12 @@ def _take_turn(job_id):
                 return True
 
 
-def pause_when_idle():
+def pause_when_idle(cancel):
     """Let the updater take over as soon as the last worker releases its files."""
     with FINISHED:
-        FINISHED.wait_for(lambda: not THREADS)
-        READY.clear()
+        FINISHED.wait_for(lambda: not THREADS or cancel.is_set())
+        if not cancel.is_set():
+            READY.clear()
 
 
 # ---------- links ----------

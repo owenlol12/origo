@@ -66,8 +66,19 @@ Homebrew builds the app on your Mac, which takes about a minute. The full name o
 
 ## Updates
 
-Once a day, while it's open, Origo updates itself and its downloaders through Homebrew, after any running jobs finish.
-You can turn that off in Settings and press **Check now** when you want to.
+Choose **Settings → Updates**. Origo checks through Homebrew only while the app is open.
+The same choice covers Origo, yt-dlp and gallery-dl. Homebrew pins are respected.
+
+| Mode | What happens |
+|---|---|
+| **Auto-update** (default) | Checks daily and installs updates once running jobs finish. |
+| **Suggest updates** | Checks daily and shows the available versions. Choose **Update now** or **Later**. |
+| **Manual** | Waits for **Check now** or **Origo → Check for Updates…**. Choose **Update now** to install. |
+
+When an app update is ready, choose **Restart now** or reopen Origo when you're ready.
+Homebrew switches the Applications link to the new version. Origo checks the new app's version
+and signature and waits for it to open successfully before asking Homebrew to remove the old copy.
+Your files, settings and saved history stay in place. Downloader updates take effect without a restart.
 
 ## Privacy
 
