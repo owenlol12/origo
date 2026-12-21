@@ -1018,13 +1018,15 @@ class Offline(unittest.TestCase):
             jobs.open_history(here)
             self.assertTrue(self.grab("clip.mp4", "mp4-h265")["cover"])
             self.assertEqual(self.grab("silent.mp4", "wav", local=True)["status"], "error")
-            self.wait_until(lambda: len(json.loads((here / "history.json").read_text())) == 2)
-            self.assertEqual((here / "history.json").stat().st_mode & 0o777, 0o600)
+            history = here / "history.json"
+            # Both jobs can finish before the first coalesced write creates the file.
+            self.wait_until(lambda: history.is_file() and len(json.loads(history.read_text())) == 2)
+            self.assertEqual(history.stat().st_mode & 0o777, 0o600)
             self.assertEqual((here / "covers").stat().st_mode & 0o777, 0o700)
             saved = list(jobs.public_jobs().items())
-            legacy = json.loads((here / "history.json").read_text())
+            legacy = json.loads(history.read_text())
             legacy[saved[0][0]]["url"] += "?private=example"
-            (here / "history.json").write_text(json.dumps(legacy))
+            history.write_text(json.dumps(legacy))
             (here / "covers" / "unrelated.jpg").touch()
             jobs.JOBS.clear()
             jobs.open_history(here)  # as the next launch does
