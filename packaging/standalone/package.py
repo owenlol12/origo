@@ -26,6 +26,8 @@ IDENTITY = os.environ.get("ORIGO_IDENTITY", "-")
 NOTARY = os.environ.get("ORIGO_NOTARY")
 MACHO = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 REPO = "https://github.com/owenlol12/origo"
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/"
+              "lsregister")
 
 
 def run(*cmd, **options):
@@ -206,6 +208,8 @@ def check(app):
         for name in tools.DOWNLOADERS:
             downloaders.test(name, tools.archives(name)[-1][1])
         update.test_launch(moved)
+        # Opening it made macOS list this temporary copy under Open With.
+        subprocess.run([LSREGISTER, "-u", str(moved)], capture_output=True)
         deny = '(version 1)(allow default)(deny file-read* (subpath "/opt/homebrew") (subpath "/usr/local"))'
         script = Path(temp) / "check.js"
         script.write_text("console.log(typeof require, 6 * 7)")

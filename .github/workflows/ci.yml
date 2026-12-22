@@ -59,3 +59,7 @@ jobs:
       # Signed for this machine only. Releases are signed and notarized on the maintainer's Mac.
       - name: Build and check the standalone app
         run: packaging/standalone/build.sh
+      # Homebrew comes after the build, so the build can't lean on it. It only makes the test files.
+      - run: brew install ffmpeg yt-dlp gallery-dl webp
+      - name: Run the tests with the app's own helpers
+        run: ORIGO_TEST_APP="$PWD/dist/standalone/Origo.app" build/standalone/venv/bin/python -m unittest discover tests
