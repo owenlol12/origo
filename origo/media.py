@@ -72,14 +72,26 @@ def probe(path, *, download=None, surround=False):
     streams = data.get("streams", [])
     cover = lambda s: s.get("disposition", {}).get("attached_pic")  # noqa: E731
     tracks = [s for s in streams if s["codec_type"] == "audio"]
-    audio = tracks[0] if tracks else None
+    audio = next((t for t in tracks if t.get("disposition", {}).get("default")), tracks[0]) if tracks else None
     if download and download != "gif" and len(tracks) > 1:
         audio = _soundtrack(tracks, audio_codecs(download), surround)
     return {
         "video": next((s for s in streams if s["codec_type"] == "video" and not cover(s)), None),
         "audio": audio,
         "format": data.get("format", {}),
+        "cover": next((s for s in streams if s["codec_type"] == "video" and cover(s)), None),
+        "tracks": len(tracks), "subtitles": sum(s["codec_type"] == "subtitle" for s in streams),
     }
+
+
+def left_out(fmt_id, info):
+    """A note about what one of the user's own files had that the new one doesn't, so its original is kept."""
+    out = []
+    if info.get("tracks", 0) > 1 and fmt_id != "gif":
+        out.append(f"Only one of {info['tracks']} audio tracks was kept.")
+    if info.get("subtitles") and FORMATS[fmt_id]["kind"] == "video" and fmt_id != "gif":
+        out.append("The subtitles were left out.")
+    return " ".join(out)
 
 
 def _soundtrack(tracks, target, surround):
@@ -203,7 +215,15 @@ def _video_args(fmt_id, v, resolution, *, software=False):
         args += ["-vf", ",".join(filters)]
     colour = _colour(dict.fromkeys(("color_primaries", "color_transfer", "color_space"), "bt709") if to_sdr(fmt_id, v) else v)
     fps = constant_fps(v)
+    if _is_rgb(v):
+        colour = _colour({"color_primaries": "bt709", "color_transfer": "bt709",
+                          **{k: x for k, x in v.items() if k in ("color_primaries", "color_transfer") and x != "unknown"},
+                          "color_space": "bt709", "color_range": "tv"})
     return args + (["-fps_mode", "cfr", "-r", fps] if fps else []) + colour
+
+
+def _is_rgb(v):
+    return v.get("pix_fmt", "").startswith(("rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "pal8"))
 
 
 def _video_filters(fmt_id, v, resolution):
@@ -219,6 +239,8 @@ def _video_filters(fmt_id, v, resolution):
     if to_sdr(fmt_id, v):  # tone-mapped by macOS, so it looks the same as Apple's own conversion
         filters.append("format=p010le,hwupload,scale_vt=color_matrix=bt709:color_primaries=bt709:"
                        "color_transfer=bt709,hwdownload,format=p010le,format=yuv420p")
+    elif _is_rgb(v) and fmt_id != "gif":  # screen recordings and animations. The default matrix is for old TV.
+        filters.append("scale=out_color_matrix=bt709:out_range=tv")
     return filters
 
 
@@ -233,6 +255,7 @@ def _audio_args(fmt_id, a, opts):
     if unchanged and codec in ("flac", "alac") and codec == a["codec_name"] and str(bits(a)) == depth:
         return ["-c:a", "copy"]
     wide = a["channels"] > 2 and not downmix
+    resample, chain = [], []
     if codec == "pcm":
         end = "be" if f["ext"] == "aiff" else "le"
         args = ["-c:a", {"16": "pcm_s16", "24": "pcm_s24", "32f": "pcm_f32"}[depth] + end]
@@ -240,6 +263,9 @@ def _audio_args(fmt_id, a, opts):
             return ["-c:a", "copy"]
     elif codec == "alac":
         args = ["-c:a", "alac", "-sample_fmt", "s16p" if depth == "16" else "s32p", "-bits_per_raw_sample", depth]
+        if wide and a.get("channel_layout") == "7.1":
+            # Apple Lossless only has the 7.1 layout with extra front speakers. Rename two channels instead of mixing them.
+            chain.append("channelmap=map=FL-FL|FR-FR|FC-FC|LFE-LFE|BL-BL|BR-BR|SL-FLC|SR-FRC:channel_layout=7.1(wide)")
     else:
         args = {"aac": ["-c:a", "aac_at", "-b:a", "640k" if wide else "320k"],
                 "opus": ["-c:a", "libopus", "-b:a", "510k" if wide else "256k"],
@@ -248,7 +274,8 @@ def _audio_args(fmt_id, a, opts):
                                            ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])]}[codec]
     if downmix:
         args += ["-ac", "2"]
-    resample, chain = [], []
+    if codec == "aac" and wide and a["channels"] == 8:
+        args[1] = "aac"  # Apple's encoder would drop the subwoofer
     if codec == "aac" and int(a["sample_rate"]) > 48000:  # the most Apple's AAC encoder takes
         rate = 44100 if int(a["sample_rate"]) % 44100 == 0 else 48000
     if rate and int(a["sample_rate"]) != rate:
@@ -273,7 +300,12 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=Fa
     if f["kind"] == "audio":
         if not a:
             raise MediaError("There's no sound in that. Pick a video format instead.")
-        cmd += ["-map", f"0:{a['index']}", "-vn"]
+        cmd += ["-map", f"0:{a['index']}"]
+        cover = info.get("cover")
+        if tags is None and cover and cover["codec_name"] in ("mjpeg", "png") and f["ext"] in ("mp3", "m4a", "flac"):
+            cmd += ["-map", f"0:{cover['index']}", "-c:v", "copy", "-disposition:v", "attached_pic"]
+        else:
+            cmd.append("-vn")
     elif not v:
         raise MediaError("There's no video in that. Pick an audio format instead.")
     elif fmt_id == "gif":
@@ -297,6 +329,10 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=Fa
         for k, val in tags.items():
             if val:
                 cmd += ["-metadata", f"{k}={val}"]
+    elif a and info["format"].get("format_name") == "ogg" and fmt_id != "gif":
+        cmd += ["-map_metadata", f"0:s:{a['index']}"]  # Ogg keeps the title and artist on the sound itself
+    elif f["kind"] == "video" and (made := info["format"].get("tags", {}).get("creation_time")):
+        cmd += ["-metadata", f"creation_time={made}"]
     if f["ext"] in ("mp4", "mov", "m4a"):
         cmd += ["-movflags", "+faststart"]
     if f["ext"] == "wav":
@@ -368,8 +404,17 @@ def _check_result(fmt_id, source, result):
         # Allow encoder padding and frame rounding, especially for low frame-rate video.
         fps = _ratio(result[kind].get("avg_frame_rate"))
         tolerance = max(0.25, 2 / fps if fps else 0)
-        if before and after and after + tolerance < before:
+        if before and after and after + tolerance < before and not _estimated(source):
             raise MediaError(f"The converted {kind} ended early ({after:.2f} of {before:.2f} seconds).")
+
+
+def _estimated(source):
+    """Raw AAC, and MP3 without an index, don't say how long they are. ffprobe guesses, often by minutes."""
+    path = source["format"].get("filename")
+    if not path or source["format"].get("format_name") not in ("aac", "mp3"):
+        return False
+    r = subprocess.run(tools.command(["ffprobe", "-v", "warning", "-show_format", str(path)]), capture_output=True, text=True)
+    return "Estimating duration" in r.stderr
 
 
 def already(fmt_id, src, info, opts):
@@ -382,6 +427,8 @@ def already(fmt_id, src, info, opts):
         return fmt_id != "pdf-image" and v["codec_name"] == f["image"]
     if f["kind"] == "video" and (fmt_id == "gif" or not v or not copies_video(fmt_id, v, opts.get("resolution"))):
         return False
+    if fmt_id == "mp4-h265" and v.get("codec_tag_string") == "hev1":
+        return False  # Apple's players need the other tag. Changing it copies the video as it is.
     if not a:
         return f["kind"] == "video"
     if fmt_id == "mov-prores":
@@ -395,6 +442,25 @@ def already(fmt_id, src, info, opts):
 
 IMAGE_CODECS = {"public.jpeg": "mjpeg", "public.png": "png", "public.tiff": "tiff", "org.webmproject.webp": "webp",
                 "public.heic": "HEIC", "public.heif": "HEIC", "com.compuserve.gif": "gif", "com.microsoft.bmp": "bmp"}
+
+
+def _image_property(path, read):
+    with objc.autorelease_pool():
+        src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        return read(src) if src and Quartz.CGImageSourceGetCount(src) else None
+
+
+def frames(path):
+    """How many pages or frames an image has."""
+    return _image_property(path, Quartz.CGImageSourceGetCount) or 1
+
+
+def is_cmyk(path):
+    """Print colours. ffmpeg ignores their profile, so macOS has to convert them."""
+    if path.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+        return False
+    return _image_property(path, lambda src: (Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None) or {}).get(
+        "ColorModel")) == "CMYK"
 
 
 def probe_image(path):
@@ -481,11 +547,15 @@ def to_png(src, dst, flatten=False, temporary=False):
         raise MediaError("Couldn't read that image. " + (log[-1][:200] if log else ""))
 
 
-def apple_image(src, dst, kind):
+SRGB = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
+
+
+def apple_image(src, dst, kind, rgb=False):
     """Convert an image with macOS's own tool, which keeps colour profiles that ffmpeg drops."""
     best = {"jpeg": ["-s", "formatOptions", "100"], "heic": ["-s", "formatOptions", "90"],
             "tiff": ["-s", "formatOptions", "lzw"]}.get(kind, [])
-    code, _ = tools.run(["sips", "-s", "format", kind, *best, str(src), "--out", str(dst)])
+    match = ["--matchTo", SRGB] if rgb else []
+    code, _ = tools.run(["sips", *match, "-s", "format", kind, *best, str(src), "--out", str(dst)])
     if code or not dst.is_file():
         raise MediaError("Couldn't read that image.")
 

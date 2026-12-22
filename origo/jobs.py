@@ -45,9 +45,14 @@ ENCODER = threading.Lock()  # video encodes run one at a time; they share one ha
 
 # ---------- files and folders ----------
 
+def clean_text(text):
+    """Some sites cut a title in the middle of an emoji. Half of one can't be saved anywhere."""
+    return str(text or "").encode("utf-8", "ignore").decode().replace("\0", "")
+
+
 def safe_name(text, limit=150):
     """A title as a filename: readable, no path separators, not hidden, at most `limit` bytes."""
-    text = unicodedata.normalize("NFC", text or "")
+    text = unicodedata.normalize("NFC", clean_text(text))
     text = re.sub(r"[/\\:]", "-", text)
     text = re.sub(r"[\x00-\x1f\x7f]", "", text)
     text = re.sub(r"\s+", " ", text).strip().lstrip(".")
@@ -534,6 +539,7 @@ def _download_progress(job_id):
 def _metadata(info, url):
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
             "date": info.get("upload_date"), "comment": fetch.public_link(info.get("webpage_url") or url)}
+    tags = {k: clean_text(v) for k, v in tags.items()}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
     return tags, channels
 
@@ -716,8 +722,12 @@ def run_file(job_id, src, fmt_id, out_dir, tmp, opts):
         update(job_id, note="It's already in that format, so there was nothing to convert.")
     elif kind == "image" and want == "image":
         save_image(job_id, src, src.stem, fmt_id, out_dir, tmp, 0, probed)
+        count = media.frames(src)
+        if count > 1:
+            update(job_id, note=f"Only the first of {count} {'pages' if ext in ('tif', 'tiff') else 'frames'} was saved.")
     else:
-        update(job_id, note=finish(job_id, src, probed, src.stem, fmt_id, out_dir, tmp, opts, None))
+        note = finish(job_id, src, probed, src.stem, fmt_id, out_dir, tmp, opts, None)
+        update(job_id, note=" ".join(x for x in (note, media.left_out(fmt_id, probed)) if x))
 
 
 def pdf_specs(path):
@@ -760,7 +770,7 @@ def run_pages(job_id, src, fmt_id, out_dir, tmp):
 
 def run_join(job_id, sources, out_dir, tmp):
     """Put images, and any PDFs among them, into one PDF in the order they were added."""
-    parts = []
+    parts, cut = [], []
     for i, src in enumerate(sources):
         tools.check()
         update(job_id, status="converting", progress=100 * i / len(sources))
@@ -770,7 +780,12 @@ def run_join(job_id, sources, out_dir, tmp):
             parts.append(src)
         elif kind_of(src) == "image":
             part = tmp / f"part-{i}.pdf"
+            if media.frames(src) > 1:
+                cut.append(src.name)
             image = readable(src, tmp, i)
+            if image == src and media.is_cmyk(src):
+                image = tmp / f"apple-{i}.png"
+                media.apple_image(src, image, "png", rgb=True)
             media.convert_image("pdf-image", image, part)
             if i == 0:
                 set_cover(job_id, image)
@@ -785,6 +800,8 @@ def run_join(job_id, sources, out_dir, tmp):
         set_cover(job_id, sources[0])
     specs = pdf_specs(out)
     add_file(job_id, save_as(out, out_dir, safe_name(sources[0].stem), "pdf"), specs, "")
+    if cut:
+        update(job_id, note=f"Only the first page or frame was used from {', '.join(cut[:3])}{' and others' if cut[3:] else ''}.")
 
 
 def run_zip(job_id, sources, out_dir, tmp):
@@ -857,6 +874,10 @@ def _prepare_image(job_id, src, fmt_id, tmp, i, probed=None):
     encoded = fmt_id == "jpg" and media.photo_jpeg(src, out)
     if not encoded and not as_served:
         src = readable(src, tmp, i)
+        same = lambda: media.probe_image(src)["video"]["codec_name"] == FORMATS[fmt_id].get("image")  # noqa: E731
+        if src == original and media.is_cmyk(src) and not same():
+            src, probed = tmp / f"apple-{i}.png", None
+            media.apple_image(original, src, "png", rgb=True)
     probed = probed or media.probe_image(src)
     v = probed["video"] or {}
     source_video = v

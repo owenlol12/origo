@@ -1,4 +1,5 @@
 """Documents, with macOS's own text engine: Word, OpenDocument, RTF, web pages, plain text and PDF."""
+import re
 import zipfile
 
 import AppKit
@@ -73,6 +74,14 @@ def _textutil(src, dst, to, ext):
 
 def _has_pictures(path):
     """Apple's converter drops pictures without saying so."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".rtfd":
+            return any(p.suffix.lower() != ".rtf" and not p.name.startswith(".") for p in path.iterdir())
+        if ext in (".html", ".htm", ".rtf"):
+            return bool(re.search(rb"\\pict\b" if ext == ".rtf" else rb"<(img|svg|picture)\b", path.read_bytes(), re.I))
+    except OSError:
+        return False
     if path.suffix.lower() not in (".docx", ".odt"):
         return False
     try:

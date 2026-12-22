@@ -128,7 +128,7 @@ def pause(thread_id, paused):
             _paused.discard(thread_id)
             _resume.notify_all()
         for proc in _running.get(thread_id, []):
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS gives the second for one that just ended
                 os.killpg(proc.pid, signal.SIGSTOP if paused else signal.SIGCONT)
 
 

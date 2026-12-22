@@ -25,11 +25,11 @@ FLAGS = f"-arch arm64 -mmacosx-version-min={TARGET} -Werror=unguarded-availabili
 # and protocol stays, so the standalone app opens the same files as Homebrew's build. libx265, libvmaf, OpenSSL, ffplay
 # and capture devices are left out. Origo encodes H.265 with VideoToolbox and TLS uses macOS.
 ENCODERS = ("prores_videotoolbox,hevc_videotoolbox,h264_videotoolbox,libx264,libsvtav1,libvpx_vp9,gif,png,mjpeg,"
-            "aac_at,alac,flac,libopus,libmp3lame,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,pcm_s24be,"
+            "aac,aac_at,alac,flac,libopus,libmp3lame,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,pcm_s24be,"
             "rawvideo,wrapped_avframe,srt,ass,ssa,movtext,webvtt")
 FILTERS = ("scale,scale_vt,crop,fps,format,hwupload,hwdownload,split,drawbox,overlay,palettegen,paletteuse,aresample,"
            "aformat,anull,null,copy,trim,atrim,setpts,asetpts,transpose,transpose_vt,hflip,vflip,rotate,setsar,"
-           "sidedata,asidedata,concat")
+           "sidedata,asidedata,concat,channelmap")
 
 
 def download(cache, *parts):

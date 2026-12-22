@@ -14,8 +14,19 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- “Move originals to the Trash” keeps the original when something was left out: extra pages or frames, extra audio
+  tracks, subtitles, or pictures in RTF and web documents. A note says what was left out.
+- MP3 and AAC files that don't state their length no longer fail as incomplete.
+- RGB video, such as some screen recordings, converts with the right colours.
+- CMYK images match how macOS shows them.
+- 7.1 surround keeps all eight channels in M4A and MP4.
+- Converting your own files keeps titles from Opus, cover art, and the date a video was made.
+- Local files use the audio track marked as default.
+- H.265 files that Apple's players can't open are fixed without re-encoding.
+- Images with the same name in different albums are all saved.
+- Pausing at the end of a playlist, and titles cut inside an emoji, no longer break a job.
+- A second copy of Origo shows the first one. Sharing a profile could lose history and unfinished downloads.
 - **Convert with Origo** in Finder keeps working when you switch between the Homebrew build and the downloaded app.
-
 - Audio and video downloads prefer lossless streams and compare audio quality before matching the output codec.
   Origo can replace a video's embedded track with a higher-quality stream.
 - MP4 keeps compatible Apple Lossless tracks and WebM keeps Vorbis tracks without re-encoding them.

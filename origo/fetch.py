@@ -262,8 +262,8 @@ def images(url, tmp, everything=False, browser=None, on_count=lambda n, slow: No
     single = re.search(r"//[^/]*wiki[^/]*/wiki/File:", url)
     limit = 1 if single else None if everything else GALLERY_LIMIT
     wanted = ", ".join(repr(e) for e in IMAGE_EXTS)
-    gallery = tmp / "gallery"
-    cmd = ["gallery-dl", "--config-ignore", "--no-colors", *_cookies(browser), "-D", str(gallery),
+    gallery = tmp / "gallery"  # with a folder per album, because two albums can use the same filenames
+    cmd = ["gallery-dl", "--config-ignore", "--no-colors", *_cookies(browser), "-d", str(gallery),
            "--download-archive", str(_gallery_archive(tmp, saved)), "--Print", "file:ORIGO-K {_archive_key!j}",
            "--retries", "3", "--http-timeout", "30", "--filter", f"extension.lower() in ({wanted})"]
     paths = {}

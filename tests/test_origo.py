@@ -317,6 +317,112 @@ class Offline(unittest.TestCase):
         self.assertIs(media._soundtrack([film, other], ("aac",), False), film)
         self.assertEqual(media._soundtrack([film, {**other, "channels": 6}], ("aac",), False)["index"], 2)
 
+    def test_anything_left_out_keeps_the_original(self):
+        import Quartz
+        from Foundation import NSURL
+        source = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(self.web / "photo.jpg")), None)
+        image, tiff = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None), self.web / "scan.tiff"
+        out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(str(tiff)), "public.tiff", 3, None)
+        for _ in range(3):
+            Quartz.CGImageDestinationAddImage(out, image, None)
+        self.assertTrue(Quartz.CGImageDestinationFinalize(out))
+        two = self.web / "two.mkv"
+        ff("-i", self.web / "clip.mp4", "-f", "lavfi", "-i", "sine=750:r=48000:d=2", "-map", "0", "-map", "1:a", "-c", "copy",
+           "-c:a:1", "flac", "-disposition:a:0", "0", "-disposition:a:1", "default", two)
+        self.assertEqual(media.probe(two)["audio"]["codec_name"], "flac")
+        page = self.web / "page-with-picture.html"
+        page.write_text("<p>Hi</p><img src=x.png>")
+        with unittest.mock.patch.object(jobs, "move_to_trash") as gone:
+            for src, fmt, note in ((tiff, "png", "first of 3 pages"), (tiff, "pdf-image", "first of 3 pages"),
+                                   (two, "mp4-h264", "one of 2 audio tracks"), (page, "txt", "pictures were left out")):
+                with self.subTest(fmt):
+                    job = self.make(src, fmt, trash=True)[0]
+                    self.assertIn(note, job["note"], job["error"])
+                    self.assertIn("The original was kept.", job["note"])
+        gone.assert_not_called()
+
+    def test_files_that_only_estimate_their_length_convert(self):
+        for name, codec in (("quiet.mp3", ("libmp3lame", "-q:a", "2", "-write_xing", "0")), ("quiet.aac", ("aac", "-b:a", "192k"))):
+            src = self.web / name
+            ff("-f", "lavfi", "-i", "anullsrc=r=44100:d=15", "-f", "lavfi", "-i", "anoisesrc=r=44100:d=5",
+               "-filter_complex", "[0][1]concat=v=0:a=1", "-c:a", *codec, src)
+            with self.subTest(name):
+                job, files = self.make(src, "wav")
+                self.assertEqual(job["status"], "done", job["error"])
+                self.assertAlmostEqual(media.duration(media.probe(files[0])), 20, delta=.3)
+
+    def test_rgb_video_keeps_its_colours(self):
+        src = self.web / "screen.mov"
+        ff("-f", "lavfi", "-i", "color=0x20C040:s=1280x720:r=10:d=1,format=rgb24", "-c:v", "png", src)
+        for fmt in ("mp4-h264", "mp4-h265", "mov-prores", "mp4-av1", "webm"):
+            with self.subTest(fmt):
+                job, files = self.make(src, fmt)
+                self.assertEqual(job["status"], "done", job["error"])
+                out = files[0]
+                self.assertEqual(media.probe(out)["video"]["color_space"], "bt709")
+                pixel = subprocess.check_output(["ffmpeg", "-v", "error", "-i", out, "-frames:v", "1", "-vf",
+                                                 "scale=2:2:in_color_matrix=bt709", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])[:3]
+                self.assertTrue(all(abs(a - b) <= 6 for a, b in zip(pixel, (32, 192, 64), strict=True)), tuple(pixel))
+
+    def test_seven_point_one_keeps_every_channel(self):
+        src = self.web / "wide.wav"
+        tones = "|".join(f"0.2*sin({200 + 100 * n if n != 3 else 60}*2*PI*t)" for n in range(8))
+        ff("-f", "lavfi", "-i", f"aevalsrc='{tones}':c=7.1:s=48000:d=1", "-c:a", "pcm_s24le", src)
+        for fmt in ("alac", "m4a", "flac", "opus"):
+            with self.subTest(fmt):
+                job, files = self.make(src, fmt, surround=True)
+                self.assertEqual(job["status"], "done", job["error"])
+                raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", files[0], "-f", "f32le", "-"])
+                self.assertEqual(media.probe(files[0])["audio"]["channels"], 8)
+                import array
+                samples = array.array("f", raw)
+                levels = [max(map(abs, samples[c::8])) for c in range(8)]
+                self.assertTrue(all(.12 < x < .3 for x in levels), levels)
+
+    def test_local_files_keep_tags_dates_and_covers(self):
+        opus, song, film = self.web / "tagged.opus", self.web / "tagged.flac", self.web / "dated.mov"
+        ff("-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus", "-metadata", "title=Tune", "-metadata", "artist=Someone", opus)
+        ff("-f", "lavfi", "-i", "sine=d=1", "-i", self.web / "photo.jpg", "-map", "0", "-map", "1", "-c:a", "flac", "-c:v", "copy",
+           "-disposition:v", "attached_pic", "-metadata", "title=Tune", song)
+        ff("-i", self.web / "clip.mp4", "-c", "copy", "-metadata", "creation_time=2020-05-06T07:08:09Z", film)
+        tags = lambda made: media.probe(made[1][0])  # noqa: E731
+        for fmt in ("mp3", "m4a", "flac"):
+            with self.subTest(fmt):
+                found = {k.lower(): v for k, v in tags(self.make(opus, fmt))["format"]["tags"].items()}
+                self.assertEqual((found["title"], found["artist"]), ("Tune", "Someone"))
+                if fmt != "flac":
+                    self.assertTrue(tags(self.make(song, fmt))["cover"])
+        self.assertIn("2020-05-06", tags(self.make(film, "mp4-h264"))["format"]["tags"]["creation_time"])
+
+    def test_print_colours_match_macos(self):
+        src, right = self.web / "print.jpg", self.web / "print.png"
+        subprocess.run(["sips", "--matchTo", "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc", "-s", "format", "jpeg",
+                        self.web / "photo.jpg", "--out", src], check=True, capture_output=True)
+        self.assertTrue(media.is_cmyk(src))
+        subprocess.run(["sips", "--matchTo", media.SRGB, "-s", "format", "png", src, "--out", right], check=True, capture_output=True)
+        pixels = lambda p: subprocess.check_output(["ffmpeg", "-v", "error", "-i", p, "-vf", "scale=4:4", "-pix_fmt",  # noqa: E731
+                                                    "rgb24", "-f", "rawvideo", "-"])
+        job, files = self.make(src, "png")
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertTrue(all(abs(a - b) < 4 for a, b in zip(pixels(right), pixels(files[0]), strict=True)))
+
+    def test_hev1_files_are_retagged_without_encoding(self):
+        src = self.web / "other.mp4"
+        ff("-f", "lavfi", "-i", "color=s=640x360:r=25:d=1", "-c:v", "hevc_videotoolbox", "-allow_sw", "1", "-tag:v", "hev1", src)
+        out = self.make(src, "mp4-h265")[1][0]
+        self.assertEqual(media.probe(out)["video"]["codec_tag_string"], "hvc1")
+
+    def test_titles_cut_inside_an_emoji_still_save(self):
+        self.assertEqual(jobs.safe_name("Fun \ud83d"), "Fun")
+        tags, _ = jobs._metadata({"title": "Fun \ud83d", "webpage_url": "https://example.com/"}, "https://example.com/")
+        self.assertEqual(tags["title"], "Fun ")
+
+    def test_pausing_a_program_that_just_ended_is_fine(self):
+        with unittest.mock.patch.dict(tools._running, {1: [unittest.mock.Mock(pid=1)]}), \
+                unittest.mock.patch.object(tools.os, "killpg", side_effect=PermissionError):
+            tools.pause(1, True)
+            tools.pause(1, False)
+
     def test_compatible_video_soundtracks_keep_their_encoded_packets(self):
         for fmt, video, audio in (("mp4-h264", "libx264", "alac"), ("webm", "libvpx-vp9", "vorbis")):
             with self.subTest(fmt):
@@ -748,7 +854,7 @@ class Offline(unittest.TestCase):
 
     def test_image_limit_counts_across_albums(self):
         fake = self.web / "gallery-dl"
-        fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -D ] && d=$2; shift; done\nmkdir -p \"$d\"\n"
+        fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -d ] && d=$2; shift; done\nmkdir -p \"$d\"\n"
                         f"for i in $(seq 200); do cp '{self.web}/photo.jpg' \"$d/$i.jpg\"; echo \"$d/$i.jpg\"; done\n")
         fake.chmod(0o755)
         with unittest.mock.patch.dict("os.environ", PATH=f"{self.web}:{app.os.environ['PATH']}"), \
@@ -765,7 +871,7 @@ class Offline(unittest.TestCase):
         def album(cmd, line):
             if cmd[0] != "gallery-dl":
                 return run(cmd, line)
-            folder = Path(cmd[cmd.index("-D") + 1])
+            folder = Path(cmd[cmd.index("-d") + 1])
             folder.mkdir()
             keys = set()
             db = Path(cmd[cmd.index("--download-archive") + 1])
