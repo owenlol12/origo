@@ -34,7 +34,9 @@ if standalone:
               "mutagen", "Cryptodome", "brotli", "curl_cffi", "cffi"]
     modules = [m for n in names for m in (collect_submodules(n, filter=lambda m: ".test" not in m and "SelfTest" not in m) or [n])]
     d = Analysis([str(root / "packaging/standalone/downloader.py")], hiddenimports=modules, excludes=sorted(skip))
-    parts += [EXE(PYZ(d.pure), d.scripts, exclude_binaries=True, name="downloader", console=True), d.binaries, d.datas]
+    # PyInstaller's startup hooks load multiprocessing and more on every run. Neither downloader uses what they set up.
+    scripts = [x for x in d.scripts if not x[0].startswith("pyi_rth_")]
+    parts += [EXE(PYZ(d.pure), scripts, exclude_binaries=True, name="downloader", console=True), d.binaries, d.datas]
     updates = {
         # GitHub redirects this to the newest stable release. Installed copies depend on it, so it must keep working.
         "SUFeedURL": "https://github.com/owenlol12/origo/releases/latest/download/appcast.xml",

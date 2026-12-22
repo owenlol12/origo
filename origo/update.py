@@ -225,6 +225,7 @@ def check(install, save=None, *, scheduled=False):
 def _check_standalone(source, install, save, scheduled):
     """The same offer and consent rules as below, without Homebrew."""
     offered, new = state["available"], source.outdated()
+    state["published"] = bool(source.app_path())  # a copy on the disk image can only update its downloaders
     state.update(available=new, tools=source.downloaders.installed())
     if new and install and (scheduled or not offered or offered == new):
         state.update(status="updating", text="Waiting for the current jobs to finish…")
@@ -336,11 +337,18 @@ def _summary():
     return "Everything is up to date." if state["published"] else "The downloaders are up to date."
 
 
+def _newer(version):
+    number = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:_\d+)?", str(version))
+    return bool(number) and tuple(map(int, number.groups())) > tuple(map(int, __version__.split(".")))
+
+
 def restore(settings):
     """Keep an offer visible across launches. Install always asks Homebrew for fresh candidates."""
     state["checked"] = settings["updateChecked"]
     state["blocked"] = settings.get("updateBlocked", "")
     offer = settings.get("updateAvailable")
+    if isinstance(offer, list):  # another copy of Origo may have saved it, or this may be the version it offered
+        offer = [n for n in offer if not (isinstance(n, dict) and n.get("name") == "origo" and not _newer(n.get("version")))]
     if (settings["updateMode"] == "suggest" and isinstance(offer, list) and offer
             and all(isinstance(n, dict) and n.get("name") in ("origo", *TOOLS)
                     and isinstance(n.get("version"), str) for n in offer)):

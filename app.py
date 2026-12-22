@@ -351,6 +351,8 @@ class App:
             self.api._restart = None
 
     def run(self):
+        if not TEST_LAUNCH and not storage.claim(SETTINGS_FILE.parent):
+            return mac.show_other_copy()
         settings = load_settings()
         jobs.open_history(SETTINGS_FILE.parent)
         self.counted = set(jobs.JOBS)

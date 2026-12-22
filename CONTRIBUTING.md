@@ -124,8 +124,8 @@ Only stable `major.minor.patch` versions ship through the formula.
 4. On a release branch, run `packaging/release.sh prepare 1.2.0`. This runs both test suites and sets the app version.
    Commit the notes and version as `chore(release): prepare 1.2.0`. Merge the pull request after the required checks pass.
 5. On the clean, updated `main`, verify the merge and CI results. Build the signed app with
-   `ORIGO_IDENTITY="Developer ID Application: …" ORIGO_NOTARY=profile packaging/standalone/build.sh`, and try it.
-   Don't tag until Apple has notarized it.
+   `ORIGO_TEAM=TEAMID packaging/standalone/build.sh`, and try it. This needs Xcode, signed in to that developer team.
+   Xcode signs the app, sends it to Apple and fetches the notarized copy. Don't tag until that has worked.
 6. Tag that exact commit with `git tag -a v1.2.0 -m "Origo 1.2.0"` and push only the tag with
    `git push origin refs/tags/v1.2.0`. Run `packaging/release.sh draft 1.2.0` to sign the update feed and upload everything
    to a draft release. Check it, then run `packaging/release.sh publish 1.2.0`. Standalone copies now see the update.

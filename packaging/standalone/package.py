@@ -1,6 +1,6 @@
 """Finish the standalone app: add its helpers, updater and licences, sign it, check it and make the disk image.
 
-Run by build.sh. Without ORIGO_IDENTITY the result is signed for testing on this Mac only.
+Run by build.sh. Without ORIGO_TEAM the result is signed for testing on this Mac only.
 """
 import argparse
 import os
@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from datetime import datetime
 from importlib import metadata
 from pathlib import Path
 
@@ -22,8 +24,7 @@ import native  # noqa: E402
 
 from origo import __version__, downloaders, tools, update  # noqa: E402
 
-IDENTITY = os.environ.get("ORIGO_IDENTITY", "-")
-NOTARY = os.environ.get("ORIGO_NOTARY")
+TEAM = os.environ.get("ORIGO_TEAM")  # a developer team that Xcode is signed in to
 MACHO = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 REPO = "https://github.com/owenlol12/origo"
 LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/"
@@ -154,29 +155,56 @@ def sign(app):
     for paths in (loose, [js], *([p] for p in (*frameworks, *nested, app))):
         # JavaScriptCore needs this to compile. Nothing else in the app does.
         wanted = {"com.apple.security.cs.allow-jit": True} if paths == [js] else {}
-        if IDENTITY == "-":  # without a team, macOS can't tell that the libraries belong to the app
+        if not TEAM:  # without a team, macOS can't tell that the libraries belong to the app
             wanted["com.apple.security.cs.disable-library-validation"] = True
         with tempfile.NamedTemporaryFile(suffix=".plist") as entitlements:
             entitlements.write(plistlib.dumps(wanted))
             entitlements.flush()
-            run("codesign", "--force", "--sign", IDENTITY, "--options", "runtime",
-                *(["--timestamp"] if IDENTITY != "-" else []),
+            run("codesign", "--force", "--sign", "-", "--options", "runtime",
                 *(["--entitlements", entitlements.name] if wanted else []), *paths)
     run("codesign", "--verify", "--deep", "--strict", app)
 
 
-def notarize(path, work):
-    """Apple checks a copy. The ticket is then attached, so the app opens without a connection too."""
-    upload = path
-    if path.suffix == ".app":
-        upload = work / "notarize.zip"
-        run("ditto", "-c", "-k", "--keepParent", path, upload)
-    result = subprocess.run(["xcrun", "notarytool", "submit", str(upload), "--keychain-profile", NOTARY, "--wait",
-                             "--output-format", "plist"], capture_output=True)
-    if result.returncode or plistlib.loads(result.stdout).get("status") != "Accepted":
-        raise SystemExit(f"Notarizing {path.name} failed. See: xcrun notarytool log")
-    run("xcrun", "stapler", "staple", path)
-    run("xcrun", "stapler", "validate", path)
+def notarize(app, work):
+    """Xcode replaces every signature with a Developer ID one, sends the app to Apple and fetches it with its ticket.
+
+    The certificate's key stays with Apple, and Xcode's own sign-in is used, so no key or password is needed here.
+    """
+    folder = work / "notarize"
+    shutil.rmtree(folder, ignore_errors=True)
+    archive, options = folder / "Origo.xcarchive", folder / "options.plist"
+    (archive / "Products/Applications").mkdir(parents=True)
+    run("ditto", app, archive / "Products/Applications/Origo.app")
+    (archive / "Info.plist").write_bytes(plistlib.dumps({
+        "ApplicationProperties": {"ApplicationPath": "Applications/Origo.app", "Architectures": ["arm64"], "Team": TEAM,
+                                  "CFBundleIdentifier": update.BUNDLE_ID, "CFBundleShortVersionString": __version__,
+                                  "CFBundleVersion": __version__, "SigningIdentity": ""},
+        "ArchiveVersion": 2, "CreationDate": datetime.now(), "Name": "Origo", "SchemeName": "Origo"}))
+    options.write_bytes(plistlib.dumps({"method": "developer-id", "signingStyle": "automatic", "destination": "upload",
+                                        "teamID": TEAM}))
+    env = {"DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer", **os.environ}
+
+    def xcode(*args):
+        return subprocess.run(["xcrun", "xcodebuild", *map(str, args), "-archivePath", str(archive),
+                               "-exportPath", str(folder / "out")], env=env, capture_output=True, text=True)
+    sent = xcode("-exportArchive", "-exportOptionsPlist", options, "-allowProvisioningUpdates")
+    if sent.returncode:
+        raise SystemExit("Xcode couldn't sign and send the app:\n" + sent.stderr[-2000:])
+    print("Sent to Apple. Waiting for the result.", flush=True)
+    deadline = time.monotonic() + 3600
+    while (ready := xcode("-exportNotarizedApp")).returncode:
+        if time.monotonic() > deadline or not re.search(r"in.progress|not.*(ready|finished|complete)|processing|pending",
+                                                         ready.stdout + ready.stderr, re.I):
+            raise SystemExit("Apple didn't notarize the app:\n" + (ready.stdout + ready.stderr)[-2000:])
+        time.sleep(20)
+    shutil.rmtree(app)
+    run("ditto", folder / "out/Origo.app", app)
+    run("xcrun", "stapler", "validate", app)
+    run("spctl", "--assess", "--type", "execute", app)
+    for path in filter(is_macho, app.rglob("*")):
+        about = subprocess.run(["codesign", "-dvv", str(path)], capture_output=True, text=True).stderr
+        if not all(x in about for x in ("Authority=Developer ID Application", f"TeamIdentifier={TEAM}", "Timestamp=", "(runtime)")):
+            raise SystemExit(f"{path.relative_to(app)} isn't signed for release.")
 
 
 # ---------- checks ----------
@@ -247,8 +275,6 @@ def disk_image(app, out):
         "icon": str(ROOT / "packaging/Origo.icns"), "icon_size": 128, "text_size": 13, "window_rect": ((200, 200), (560, 340)),
         "icon_locations": {"Origo.app": (150, 160), "Applications": (410, 160)}, "default_view": "icon-view",
         "show_toolbar": False, "show_status_bar": False, "show_sidebar": False, "show_pathbar": False})
-    if IDENTITY != "-":
-        run("codesign", "--sign", IDENTITY, "--timestamp", out)
 
 
 def sources(files, out):
@@ -267,8 +293,6 @@ def main():
     for name in ("--work", "--cache", "--out"):
         parser.add_argument(name, type=Path, required=True)
     args = parser.parse_args()
-    if NOTARY and IDENTITY == "-":
-        parser.error("Set ORIGO_IDENTITY to notarize.")
     files = native.download(args.cache, "native", "app", "source")
     shutil.rmtree(args.out, ignore_errors=True)
     args.out.mkdir(parents=True)
@@ -276,15 +300,11 @@ def main():
     run("ditto", args.work / "dist/Origo.app", app)
     assemble(app, args.work, files)
     sign(app)
-    check(app)
-    if NOTARY:
+    if TEAM:
         notarize(app, args.work)
+    check(app)
     image = args.out / f"Origo-{__version__}.dmg"
     disk_image(app, image)
-    if NOTARY:
-        notarize(image, args.work)
-        run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", image)
-        run("spctl", "--assess", "--type", "execute", app)
     sources(files, args.out / f"Origo-{__version__}-sources.tar")
     size = sum(p.stat().st_size for p in app.rglob("*") if p.is_file() and not p.is_symlink())
     print(f"{image} is {image.stat().st_size / 1e6:.1f} MB. Installed, Origo takes {size / 1e6:.1f} MB.")

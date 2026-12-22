@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import app
-from origo import downloaders, finder, jobs, mac, standalone, tools, update
+from origo import downloaders, finder, jobs, mac, standalone, storage, tools, update
 
 
 def wheel(files):
@@ -207,6 +207,9 @@ class Standalone(unittest.TestCase):
             run.return_value.item = None
             with self.assertRaisesRegex(update.UpdateError, "offline"):
                 standalone.outdated()
+        with patch.object(downloaders, "outdated", return_value=offer[1:]), \
+                patch.object(standalone, "_run", side_effect=update.UpdateError("no feed")):
+            self.assertEqual(standalone.outdated(), offer[1:])
 
     def test_any_failure_leaves_the_updater_usable(self):
         for error in (SyntaxError("x"), ImportError("x"), HTTPException("x")):
@@ -214,6 +217,29 @@ class Standalone(unittest.TestCase):
                 update.check(True, Mock(), scheduled=True)
             self.assertEqual(update.state["status"], "error")
             self.assertTrue(jobs.READY.is_set())
+
+    def test_jobs_only_wait_for_the_downloaders(self):
+        def sparkle(_):
+            self.assertTrue(jobs.READY.is_set())
+            return Mock(restart=Mock(), item=Mock(displayVersionString=lambda: "9.0.0", itemDescription=lambda: ""))
+        jobs.READY.clear()
+        with patch.object(standalone, "_run", side_effect=sparkle):
+            standalone.install([{"name": "origo", "version": "9.0.0"}])
+
+    def test_a_saved_offer_for_this_version_is_dropped(self):
+        for version, kept in ((update.__version__, []), (update.__version__ + "_1", []), ("0.9.0", []), ("99.0.0", ["99.0.0"])):
+            update.state["available"] = []
+            update.restore({"updateChecked": 1, "updateMode": "suggest", "updateAvailable": [{"name": "origo", "version": version}]})
+            self.assertEqual([n["version"] for n in update.state["available"]], kept)
+
+    def test_only_one_copy_uses_a_profile(self):
+        script = "import sys; from pathlib import Path; from origo import storage; print(storage.claim(Path(sys.argv[1]), .2))"
+        other = lambda: subprocess.run([sys.executable, "-c", script, str(self.root / "profile")],  # noqa: E731
+                                       capture_output=True, text=True, cwd=Path(app.__file__).parent).stdout.strip()
+        self.assertTrue(storage.claim(self.root / "profile"))
+        self.assertEqual(other(), "False")
+        storage.claim.handle.close()
+        self.assertEqual(other(), "True")
 
     def test_saved_offers_keep_their_release_notes(self):
         (self.app / "Resources/CHANGELOG.md").write_text("")

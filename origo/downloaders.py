@@ -8,6 +8,7 @@ import importlib.util
 import json
 import marshal
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.request
@@ -97,6 +98,8 @@ def install(name, version):
     storage.private_folder(tools.UPDATED)
     folder = tools.UPDATED / importlib.util.MAGIC_NUMBER.hex()
     storage.private_folder(folder)
+    for unfinished in folder.glob(".new-*"):  # Origo quit during an earlier update
+        shutil.rmtree(unfinished, ignore_errors=True)
     with tempfile.TemporaryDirectory(dir=folder, prefix=".new-") as temp:
         files = []
         for number, (link, sha) in enumerate(wheels):

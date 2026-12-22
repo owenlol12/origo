@@ -3,7 +3,7 @@
 # and Apple's command line tools. Everything lands in build/standalone and dist/standalone.
 #
 #   packaging/standalone/build.sh                      signed for this Mac only, for testing
-#   ORIGO_IDENTITY="Developer ID Application: ..." ORIGO_NOTARY=profile packaging/standalone/build.sh
+#   ORIGO_TEAM=TEAMID packaging/standalone/build.sh    signed and notarized through Xcode, for a release
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD

@@ -21,6 +21,7 @@ class Updates(unittest.TestCase):
         self.link.parent.mkdir()
         self.enterContext(patch.object(app, "SETTINGS_FILE", self.root / "settings.json"))
         self.enterContext(patch.object(tools, "APP", None))
+        self.enterContext(patch.object(update, "__version__", "1.1.0"))  # the copy these updates start from
         self.enterContext(patch.object(update, "_wake", threading.Event()))
         self.enterContext(patch.object(update, "_stopping", threading.Event()))
         self.enterContext(patch.dict(update.state, status="idle", checked=0, available=[], restart="", text="", blocked=""))

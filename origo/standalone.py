@@ -118,12 +118,16 @@ def outdated():
     except (downloaders.DownloaderError, OSError, HTTPException, ValueError, LookupError) as e:
         error = e
     if app_path():
-        s = _run(lambda updater: updater.checkForUpdateInformation())
-        if s.item:
+        s = None
+        try:
+            s = _run(lambda updater: updater.checkForUpdateInformation())
+        except update.UpdateError as e:
+            error = e
+        if s and s.item:
             version = str(s.item.displayVersionString())
             new.insert(0, {"name": "origo", "version": version, "notes": str(s.item.itemDescription() or "")})
     if error and not new:
-        raise update.UpdateError(f"Origo couldn't check for new downloaders. {error}")
+        raise update.UpdateError(str(error))
     return new
 
 
@@ -140,6 +144,7 @@ def install(new):
                 downloaders.REJECTED.add((n["name"], n["version"]))
                 failed.append(str(e))
     update.state["tools"] = downloaders.installed()
+    jobs.READY.set()  # Sparkle's download can be slow, and it only replaces Origo after it quits
     if any(n["name"] == "origo" for n in new):
         s = _run(lambda updater: updater.checkForUpdatesInBackground())
         if not s.restart:

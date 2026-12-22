@@ -42,13 +42,18 @@ if [ "$step" = draft ]; then
   notes=$(awk -v v="## [$version] - " 'index($0, v) == 1 {on=1; next} /^## / || /^\[.*\]: / {on=0} on' CHANGELOG.md)
   [ -n "$notes" ] || fail "Add release notes to CHANGELOG.md first."
   # Only a download that Apple has notarized may go out.
-  xcrun stapler validate "$image"
-  spctl --assess --type open --context context:primary-signature "$image"
-  rm -rf "${feed%/*}"
+  mount=$(mktemp -d)
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$image"
+  trap 'hdiutil detach -quiet "$mount"' EXIT
+  xcrun stapler validate "$mount/Origo.app"
+  spctl --assess --type execute "$mount/Origo.app"
+  [ "$(plutil -extract CFBundleShortVersionString raw "$mount/Origo.app/Contents/Info.plist")" = "$version" ] || fail "Rebuild the app."
+  rm -rf "${feed%/*}" build/standalone/sparkle
   mkdir -p "${feed%/*}" build/standalone/sparkle
   ln "$image" "${feed%/*}/"
   printf '%s\n' "$notes" | sed -e 's/^### //' -e 's/\*\*//g' > "${feed%/*}/Origo-$version.txt"
-  tar -xJf build/standalone/cache/Sparkle-*.tar.xz -C build/standalone/sparkle
+  sparkle=$(sed -n 's|.*"name": "Sparkle".*/\(Sparkle-[0-9.]*\.tar\.xz\)".*|\1|p' packaging/standalone/sources.json)
+  tar -xJf "${ORIGO_CACHE:-build/standalone/cache}/$sparkle" -C build/standalone/sparkle
   build/standalone/sparkle/bin/generate_appcast --account io.github.owenlol12.origo --embed-release-notes \
     --maximum-deltas 0 --download-url-prefix "$repo/releases/download/v$version/" --link "$repo" "${feed%/*}"
   grep -q 'sparkle:edSignature=' "$feed" || fail "The feed isn't signed."

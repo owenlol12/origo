@@ -4,6 +4,7 @@ The whole window is see-through: a light blur of what's behind it, under one thi
 aren't used, because they blur shapes away and make colours stronger. Liquid Glass is kept for the toolbar's buttons.
 """
 import ctypes
+import os
 import subprocess
 import threading
 
@@ -199,6 +200,14 @@ def ask_to_stop(count):
 
 def quit_app():
     on_main(lambda: AppKit.NSApp.terminate_(None))
+
+
+def show_other_copy():
+    """Bring the copy of Origo that's already open to the front."""
+    name = AppKit.NSBundle.mainBundle().bundleIdentifier()
+    for app in AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(name) if name else ():
+        if app.processIdentifier() != os.getpid():
+            app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
 
 
 def reopen_after_quit(pid, app):
