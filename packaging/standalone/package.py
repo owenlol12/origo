@@ -203,7 +203,8 @@ def notarize(app, work):
     run("spctl", "--assess", "--type", "execute", app)
     for path in filter(is_macho, app.rglob("*")):
         about = subprocess.run(["codesign", "-dvv", str(path)], capture_output=True, text=True).stderr
-        if not all(x in about for x in ("Authority=Developer ID Application", f"TeamIdentifier={TEAM}", "Timestamp=", "(runtime)")):
+        wanted = ("Authority=Developer ID Application", f"TeamIdentifier={TEAM}", "Timestamp=", "(runtime)")
+        if not all(x in about for x in wanted):
             raise SystemExit(f"{path.relative_to(app)} isn't signed for release.")
 
 
