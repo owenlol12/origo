@@ -45,6 +45,7 @@ packaging/install.sh
 | `origo/storage.py` | Private, atomic settings and history files |
 | `origo/formats.py` | Every format and its choices |
 | `origo/fetch.py` | Downloading |
+| `origo/plugins/yt_dlp_plugins/` | Audio selection shared by the yt-dlp plugin and the downloaded file probe |
 | `origo/media.py` | Video, audio and images |
 | `origo/docs.py` | Documents and PDFs |
 | `origo/archive.py` | Zips |

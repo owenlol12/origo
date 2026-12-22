@@ -553,7 +553,7 @@ def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, tota
                 set_cover(job_id, cover)
 
     def convert_audio(src, tags):
-        probed = media.probe(src)
+        probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
         out = src.parent / f"out.{FORMATS[fmt_id]['ext']}"
         result = media.convert(fmt_id, src, out, probed, opts, tags)
         return out, probed, result
@@ -577,7 +577,8 @@ def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, tota
                 publish()
         else:
             try:
-                finish(job_id, src, media.probe(src), title, fmt_id, out_dir, src.parent, opts, tags, channels, item)
+                probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
+                finish(job_id, src, probed, title, fmt_id, out_dir, src.parent, opts, tags, channels, item)
                 shutil.rmtree(src.parent, ignore_errors=True)
             except media.MediaError as e:
                 failed.append(str(e))
@@ -601,7 +602,8 @@ def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
     offer_all = count > 1 and item is None
     if offer_all:
         item = fetch._item_key(info, info.get("webpage_url") or url)
-    note = finish(job_id, src, media.probe(src), info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
+    probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
+    note = finish(job_id, src, probed, info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
     if offer_all:
         add_offer(job_id, "everything", f"This is the first of {count} in that link.", f"Save all {count}")
     return note

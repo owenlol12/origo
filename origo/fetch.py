@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 from . import __version__, tools
-from .formats import FORMATS, order, selector
+from .formats import FORMATS, selection
 from .media import MediaError
 
 BROWSERS = ("safari", "chrome", "firefox", "edge", "brave")
@@ -145,7 +145,7 @@ def _download(urls, fmt_id, tmp, opts, browser, template, start, progress, finis
     if identify:
         folder /= "%(autonumber)05d"
     cmd = _ytdlp(
-        "-f", selector(fmt_id, opts.get("surround")), *order(fmt_id, opts.get("resolution")), "--merge-output-format", "mp4/mkv",
+        *selection(fmt_id, opts), "--merge-output-format", "mp4/mkv",
         "--concurrent-fragments", str(PIECES), "--abort-on-unavailable-fragments",
         "--no-playlist", "--playlist-items", "1", "--no-write-playlist-metafiles", "--match-filters", "!is_live",
         "--write-info-json", "-o", str(folder / template), "-o", "infojson:" + str(folder / "media"),

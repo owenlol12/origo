@@ -12,7 +12,8 @@ import Quartz
 from Foundation import NSURL
 
 from . import tools
-from .formats import FORMATS
+from .formats import FORMATS, audio_codecs
+from .plugins.yt_dlp_plugins.audio import audio_rank
 
 CODEC_NAMES = {"hevc": "H.265", "h264": "H.264", "av1": "AV1", "vp9": "VP9", "prores": "ProRes 422",
                "aac": "AAC", "opus": "Opus", "mp3": "MP3", "alac": "ALAC", "flac": "FLAC", "vorbis": "Vorbis",
@@ -64,17 +65,38 @@ def _pcm_header(source):
     return {"video": None, "audio": audio, "format": {"format_name": "wav", "duration": duration}}
 
 
-def probe(path):
+def probe(path, *, download=None, surround=False):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
                        capture_output=True, text=True)
     data = json.loads(r.stdout or "{}")
     streams = data.get("streams", [])
     cover = lambda s: s.get("disposition", {}).get("attached_pic")  # noqa: E731
+    tracks = [s for s in streams if s["codec_type"] == "audio"]
+    audio = tracks[0] if tracks else None
+    if download and download != "gif" and len(tracks) > 1:
+        audio = _soundtrack(tracks, audio_codecs(download), surround)
     return {
         "video": next((s for s in streams if s["codec_type"] == "video" and not cover(s)), None),
-        "audio": next((s for s in streams if s["codec_type"] == "audio"), None),
+        "audio": audio,
         "format": data.get("format", {}),
     }
+
+
+def _soundtrack(tracks, target, surround):
+    """A single download can contain multiple encodings of the same soundtrack."""
+    def role(track):
+        flags = track.get("disposition", {})
+        return (track.get("tags", {}).get("language"),
+                *(flags.get(k, 0) for k in ("comment", "visual_impaired", "hearing_impaired", "descriptions")))
+
+    def rank(track):
+        codec = "dts-hd ma" if track.get("profile") == "DTS-HD MA" else track.get("codec_name")
+        return audio_rank(codec, target=target, surround=surround, channels=track.get("channels"),
+                          rate=int(track.get("sample_rate") or 0), depth=bits(track), bitrate=int(track.get("bit_rate") or 0))
+
+    default = next((t for t in tracks if t.get("disposition", {}).get("default")), tracks[0])
+    wanted = role(default)
+    return max((t for t in tracks if role(t) == wanted), key=rank)
 
 
 def _ratio(text):
@@ -201,9 +223,10 @@ def _video_filters(fmt_id, v, resolution):
 
 def _audio_args(fmt_id, a, opts):
     f, depth, rate = FORMATS[fmt_id], opts.get("depth", "24"), opts.get("rate")
-    codec = "pcm" if fmt_id == "mov-prores" else f.get("audio", "aac")
+    codecs = audio_codecs(fmt_id)
+    codec = codecs[0]
     downmix = a["channels"] > 2 and (not opts.get("surround") or codec == "mp3")
-    if codec == a["codec_name"] and codec in ("aac", "opus", "mp3") and not downmix:
+    if not downmix and a["codec_name"] in codecs and codec in ("aac", "opus", "mp3"):
         return ["-c:a", "copy"]
     unchanged = not downmix and (not rate or int(a["sample_rate"]) == rate)
     if unchanged and codec in ("flac", "alac") and codec == a["codec_name"] and str(bits(a)) == depth:

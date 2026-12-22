@@ -1,11 +1,18 @@
 # Builds Origo.app. Run from the repo: pyinstaller packaging/Origo.spec
 import re
 from pathlib import Path
+from zipfile import ZipFile
 
 root = Path(SPECPATH).parent
 version = re.search(r'__version__ = "(.+)"', (root / "origo" / "__init__.py").read_text())[1]
 # Only the files the webview loads belong in the bundle. Local exports may sit alongside them.
 assets = [(str(root / "ui" / name), "ui") for name in ("index.html", "app.js", "style.css")]
+# yt-dlp runs separately. A read-only plugin archive keeps Python caches out of the signed app.
+plugin = Path(workpath) / "audio.zip"
+with ZipFile(plugin, "w") as archive:
+    for name in ("yt_dlp_plugins/audio.py", "yt_dlp_plugins/postprocessor/origo.py"):
+        archive.write(root / "origo" / "plugins" / name, name)
+assets.append((str(plugin), "origo"))
 a = Analysis([str(root / "app.py")], datas=[*assets, (str(root / "LICENSE"), ".")], excludes=["tkinter", "unittest", "pydoc"])
 exe = EXE(PYZ(a.pure), a.scripts, exclude_binaries=True, name="Origo", console=False)
 app = BUNDLE(

@@ -47,6 +47,12 @@ Review the selection and output format in Origo before converting.
 | Document | PDF, DOCX, RTF, TXT | From Word, OpenDocument, RTF, web pages and plain text. Files only. |
 | Zip | ZIP | Files and folders. |
 
+- For audio and video links, Origo prefers lossless audio, even when you choose MP3 or AAC.
+  If only lossy streams are available, it compares the site's audio quality ratings, bitrate and sample rate.
+  A matching codec breaks ties. Origo copies compatible audio without re-encoding it, including
+  AAC and Apple Lossless in MP4 and Opus and Vorbis in WebM.
+- Origo keeps the original or default language when the site identifies it. Selecting surround prioritises
+  a surround track. The default output is stereo for multichannel sources.
 - If a file already is what you asked for, it's kept as it is and not copied.
 - Text files in old Chinese, Japanese and Western encodings are recognised, and saved as UTF-8.
 - Zips leave out the hidden files that Mac zips add, keep every name readable on Windows, and are read back and checked.
@@ -65,7 +71,8 @@ Review the selection and output format in Origo before converting.
 
 ### What it can't do
 
-- A lossless format doesn't improve a lossy source. A WAV from YouTube is a clean copy of a stream that is usually about 130-160 kbps.
+- Origo can only compare the streams and details a site makes available to you. Saving a YouTube Opus stream
+  as WAV preserves the decoded sound. It can't restore detail lost in the original compression.
 - Video, MP3 and JPG files are already compressed, so a zip barely makes them smaller.
 - Documents keep their text and styles, but not their pictures. Origo says so when that happens.
 - It can't open Pages, Keynote, Numbers, PowerPoint or Excel files, except to zip them.

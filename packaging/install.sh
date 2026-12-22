@@ -14,6 +14,7 @@ if brew list --full-name --formula | grep -qx "owenlol12/origo/origo"; then
 fi
 mkdir -p "$tap/Formula"
 COPYFILE_DISABLE=1 tar -czf "$archive" app.py origo/*.py ui/index.html ui/app.js ui/style.css \
+  origo/plugins/yt_dlp_plugins/audio.py origo/plugins/yt_dlp_plugins/postprocessor/origo.py \
   packaging/Origo.spec packaging/Origo.icns README.md LICENSE
 sha=$(shasum -a 256 "$archive")
 sha=${sha%% *}

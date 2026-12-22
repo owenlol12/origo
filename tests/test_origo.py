@@ -26,11 +26,15 @@ from Foundation import NSURL
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 from origo import archive, docs, fetch, jobs, media, tools, update  # noqa: E402
-from origo.formats import FORMATS, clean, order, selector  # noqa: E402
+from origo.formats import FORMATS, clean, selection  # noqa: E402
 
 
 def ff(*args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
+
+
+def audio_packets(path, track="0:a:0"):
+    return subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-map", track, "-c", "copy", "-f", "data", "-"])
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -286,6 +290,50 @@ class Offline(unittest.TestCase):
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav"))["audio"]["channels"], 2)
         self.assertEqual(media.probe(self.saved("surround.mp4", "wav", surround=True))["audio"]["channels"], 6)
         self.assertEqual(media.probe(self.saved("surround.mp4", "mp3", surround=True))["audio"]["channels"], 2)
+
+    def test_download_uses_lossless_track_in_same_language(self):
+        src = self.web / "tracks.mkv"
+        ff("-i", self.web / "clip.mp4", "-f", "lavfi", "-i", "sine=750:r=48000:d=2",
+           "-map", "0", "-map", "1:a", "-c", "copy", "-c:a:1", "flac", "-metadata:s:a:0", "language=eng",
+           "-metadata:s:a:1", "language=eng", "-disposition:a:0", "default", src)
+        self.assertEqual(media.probe(src)["audio"]["codec_name"], "aac")  # local files keep their existing behavior
+        self.assertEqual(media.probe(src, download="m4a")["audio"]["codec_name"], "flac")
+        out = self.saved(src.name, "flac", depth="16")
+
+        self.assertEqual(audio_packets(src, "0:a:1"), audio_packets(out))
+        for option in (("-metadata:s:a:1", "language=fra"), ("-disposition:a:1", "comment")):
+            changed = self.out / "different.mkv"
+            ff("-i", src, "-map", "0", "-c", "copy", *option, changed)
+            self.assertEqual(media.probe(changed, download="flac")["audio"]["codec_name"], "aac")
+
+    def test_compatible_video_soundtracks_keep_their_encoded_packets(self):
+        for fmt, video, audio in (("mp4-h264", "libx264", "alac"), ("webm", "libvpx-vp9", "vorbis")):
+            with self.subTest(fmt):
+                src = self.web / f"copy-{audio}.mkv"
+                ff("-f", "lavfi", "-i", "color=s=160x96:r=25:d=1", "-f", "lavfi", "-i", "sine=r=48000:d=1",
+                   "-ac", "2", "-c:a", audio, "-strict", "-2", "-c:v", video, src)
+                out = self.saved(src.name, fmt)
+                self.assertEqual(media.probe(out)["audio"]["codec_name"], audio)
+                self.assertEqual(audio_packets(src), audio_packets(out))
+
+    def test_merging_replaces_embedded_audio_without_encoding(self):
+        lossless = self.web / "lossless.flac"
+        ff("-f", "lavfi", "-i", "sine=880:r=48000:d=2", "-c:a", "flac", lossless)
+        info = self.out / "info.json"
+        info.write_text(json.dumps(source_info([
+            stream_info("video", url=self.base + "clip.mp4", vcodec="h264", acodec="aac", abr=192, height=180),
+            stream_info("music", url=self.base + lossless.name, ext="flac", acodec="flac", abr=80)])))
+        path = self.out / "merged.mkv"
+        run = subprocess.run(["yt-dlp", "--ignore-config", "--load-info-json", str(info), *selection("mp4-h264", {}),
+                              "--merge-output-format", "mp4/mkv", "-o", str(path)], text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        merged = media.probe(path)
+        self.assertEqual((merged["video"]["codec_name"], merged["audio"]["codec_name"]), ("h264", "flac"))
+
+        def samples(file):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", file, "-map", "0:a:0", "-f", "s16le", "-"])
+
+        self.assertEqual(samples(lossless), samples(path))
 
     def test_apple_lossless_round_trip_and_m4a_codec_choice(self):
         for depth in ("16", "24"):
@@ -1124,37 +1172,89 @@ class Offline(unittest.TestCase):
         self.assertEqual((v["pix_fmt"], v["color_transfer"], v["color_primaries"], v["color_space"]),
                          ("yuv420p", "bt709", "bt709", "bt709"))
 
-    def test_selectors_parse(self):
-        meta = Path(self.dir.name) / "info.json"
-        fmt = lambda i, **k: {"format_id": i, "url": "http://127.0.0.1/x", "ext": "mp4", "protocol": "https", **k}  # noqa: E731
-        meta.write_text(json.dumps({"id": "x", "title": "x", "extractor": "x", "extractor_key": "Youtube", "webpage_url": "http://127.0.0.1/", "formats": [
-            fmt("stereo-opus", vcodec="none", acodec="opus", audio_channels=2, abr=129, tbr=129),
-            fmt("stereo-aac", vcodec="none", acodec="mp4a.40.2", audio_channels=2, abr=128, tbr=128),
-            fmt("surround", vcodec="none", acodec="mp4a.40.2", audio_channels=6, abr=388, tbr=388),
-            fmt("hd-h264", vcodec="avc1.64002A", acodec="none", width=1920, height=1080, tbr=3000),
-            fmt("uhd-vp9", vcodec="vp9", acodec="none", width=3840, height=2160, tbr=18000),
-            fmt("uhd-av1", vcodec="av01.0.13M.08", acodec="none", width=3840, height=2160, tbr=8000)]}))
-        want = {"mp4-h264": "uhd-vp9+stereo-aac", "mp4-h264 1080": "hd-h264+stereo-aac", "mp4-av1": "uhd-av1+stereo-aac", "mp4-h265": "uhd-vp9+stereo-aac",
-                "webm": "uhd-vp9+stereo-opus",
-                "mov-prores": "uhd-av1+stereo-opus", "wav": "stereo-opus", "m4a": "stereo-aac", "opus": "stereo-opus"}
-        for f, ids in want.items():
-            with self.subTest(f):
-                f, _, size = f.partition(" ")
-                r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f), *order(f, int(size or 0)),
-                                    "--print", "format_id"], capture_output=True, text=True)
-                self.assertEqual(r.stdout.strip(), ids, r.stderr)
-        data = json.loads(meta.read_text())
-        data["formats"].append(fmt("uhd-hevc", vcodec="hev1", acodec="none", width=3840, height=2160, tbr=12000))
-        meta.write_text(json.dumps(data))
-        selected = subprocess.check_output(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta),
-                                            "-f", selector("mp4-h265"), *order("mp4-h265"), "--print", "format_id"], text=True)
-        self.assertEqual(selected.strip(), "uhd-hevc+stereo-aac")
-        data["formats"][2]["acodec"] = "opus"
-        meta.write_text(json.dumps(data))
-        for f, expected in (("m4a", "surround"), ("mp4-h264", "hd-h264+surround")):
-            r = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta), "-f", selector(f, True),
-                                *order(f, 1080), "--print", "format_id"], capture_output=True, text=True)
-            self.assertEqual(r.stdout.strip(), expected, r.stderr)
+
+
+def stream_info(name, **extra):
+    return {"format_id": name, "url": "http://127.0.0.1/x", "ext": "mp4", "vcodec": "none", **extra}
+
+
+def source_info(formats, item="x"):
+    return {"id": item, "title": item, "extractor": "test", "extractor_key": "Generic", "duration": 2,
+            "webpage_url": "http://127.0.0.1/", "formats": formats}
+
+
+class FormatSelection(unittest.TestCase):
+    def selected(self, fmt, *cases, **opts):
+        # One offline extraction per case, in the same process like Origo's playlist batches.
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = Path(tmp) / "info.json"
+            meta.write_text(json.dumps([source_info(formats, str(i)) for i, formats in enumerate(cases)]))
+            run = subprocess.run(["yt-dlp", "--ignore-config", "--simulate", "--load-info-json", str(meta),
+                                  *selection(fmt, clean(fmt, opts)), "--print", "format_id"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.splitlines()
+
+    def test_quality_precedes_output_codec_for_all_downloads(self):
+        streams = [stream_info("opus-low", acodec="opus", audio_channels=2, abr=129),
+                   stream_info("aac-low", acodec="mp4a.40.2", audio_channels=2, abr=128),
+                   stream_info("surround", acodec="aac", audio_channels=6, abr=388),
+                   stream_info("hd", vcodec="avc1.64002A", acodec="none", width=1920, height=1080, tbr=3000),
+                   stream_info("vp9", vcodec="vp9", acodec="none", width=3840, height=2160, tbr=18000),
+                   stream_info("av1", vcodec="av01.0.13M.08", acodec="none", width=3840, height=2160, tbr=8000)]
+        better = [*streams, stream_info("aac-high", acodec="mp4a.40.2", abr=256, audio_channels=2)]
+        lossless = [*better, stream_info("master", acodec="fLaC", abr=110, audio_channels=2)]
+        video = {"mp4-h264": "vp9+", "mp4-h265": "vp9+", "mp4-av1": "av1+", "webm": "vp9+", "mov-prores": "av1+"}
+        for fmt, spec in FORMATS.items():
+            if spec["kind"] not in ("video", "audio") or fmt == "gif":
+                continue
+            with self.subTest(fmt):
+                self.assertEqual(self.selected(fmt, streams, better, lossless),
+                                 [video.get(fmt, "") + name for name in ("opus-low", "aac-high", "master")])
+        self.assertEqual(self.selected("gif", lossless, resolution=1080), ["hd"])
+        hevc = stream_info("hevc", vcodec="hev1", acodec="none", width=3840, height=2160, tbr=12000)
+        self.assertEqual(self.selected("mp4-h265", [*lossless, hevc]), ["hevc+master"])
+        self.assertEqual(self.selected("mp4-h264", lossless, resolution=1080, surround=True), ["hd+surround"])
+        self.assertEqual(self.selected("m4a", lossless, surround=True), ["surround"])
+
+    def test_lossless_sources_and_quality_ties(self):
+        aac = stream_info("audio-a", acodec="mp4a.40.2", abr=160)
+        opus = stream_info("audio-b", acodec="opus", abr=160)
+        variants = [stream_info("master", acodec=codec) for codec in ("flac", "alac", "pcm_s16le", "pcm_f32be", "wavpack", "truehd")]
+        variants.extend(stream_info("master", ext=ext) for ext in ("wav", "aiff", "flac"))
+        self.assertEqual(self.selected("m4a", *([aac, v] for v in variants)), ["master"] * len(variants))
+        self.assertEqual(self.selected("m4a", [opus, aac]), ["audio-a"])
+        self.assertEqual(self.selected("opus", [opus, aac]), ["audio-b"])
+        cd = stream_info("cd", acodec="flac", asr=44100, audio_bit_depth=16)
+        high = stream_info("high", acodec="alac", asr=96000, audio_bit_depth=24)
+        self.assertEqual(self.selected("flac", [cd, high], [cd, {**high, "asr": 44100, "audio_bit_depth": 16}]), ["high", "cd"])
+
+    def test_muxed_tracks_language_and_missing_bitrates(self):
+        video = stream_info("main", vcodec="h264", acodec="aac", width=1920, height=1080, abr=128, tbr=10000)
+        master = stream_info("alternate", vcodec="h264", acodec="alac", width=320, height=180, tbr=800)
+        opus = stream_info("separate", acodec="opus", abr=256)
+        self.assertEqual(self.selected("wav", [video, opus], [video, opus, master]), ["separate", "alternate"])
+        self.assertEqual(self.selected("mp4-h264", [video, opus], [video, opus, master], [video, {**opus, "abr": 96}]),
+                         ["main+separate", "main+alternate", "main"])
+        original = {**opus, "language": "en", "language_preference": 10}
+        dub = {**master, "format_id": "dub", "language": "fr", "language_preference": -1}
+        self.assertEqual(self.selected("wav", [original, dub], [original, dub, {**master, "language": "en"}]),
+                         ["separate", "alternate"])
+        low = stream_info("low", quality=1, acodec="aac")
+        high = stream_info("high", quality=3, acodec="opus")
+        self.assertEqual(self.selected("m4a", [low, high], [{**low, "abr": 130}, {**high, "abr": 129}, {**video, "quality": 9}],
+                                       [video, stream_info("estimate", acodec="opus", filesize=64000)]),
+                         ["high", "high", "estimate"])
+
+    def test_copy_compatible_audio_and_only_downmix_when_needed(self):
+        for fmt, codec in (("m4a", "aac"), ("opus", "opus"), ("mp3", "mp3"), ("webm", "opus"),
+                           ("webm", "vorbis"), ("mp4-h264", "aac"), ("mp4-h265", "alac")):
+            with self.subTest(fmt):
+                track = {"codec_name": codec, "sample_rate": "48000", "channels": 2}
+                self.assertEqual(media._audio_args(fmt, track, {}), ["-c:a", "copy"])
+                wide = {**track, "channels": 6}
+                self.assertIn("-ac", media._audio_args(fmt, wide, {}))
+                if fmt != "mp3":
+                    self.assertEqual(media._audio_args(fmt, wide, {"surround": True}), ["-c:a", "copy"])
 
 
 if __name__ == "__main__":

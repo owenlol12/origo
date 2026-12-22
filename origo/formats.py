@@ -3,6 +3,7 @@
 A format says only what kind of file it is. Resolution, bit depth and sample rate are choices of their own.
 If the source already matches what was asked for, it's copied. Otherwise it's converted. Nothing is refused.
 """
+from pathlib import Path
 
 RESOLUTION = [(0, "Source"), (2160, "2160p"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p")]
 RATE = [(0, "Source"), (48000, "48 kHz"), (44100, "44.1 kHz")]
@@ -11,9 +12,6 @@ DEPTH = {"16": "16-bit", "24": "24-bit", "32f": "32-bit float"}
 GIF_SIZE = [(480, "480p"), (720, "720p"), (360, "360p"), (240, "240p")]
 GROUP = {"zip": [("one", "One zip"), ("each", "One per item")], "pdf-image": [("each", "One per image"), ("one", "All in one")]}
 
-AAC = "^(mp4a|aac)"
-OPUS = "^opus"
-
 FORMATS = {
     "mp4-h265": dict(kind="video", name="MP4", codec="H.265", ext="mp4", video="hevc", prefer="h265",
                      detail="Smaller files than H.264 at the same quality. Opens in QuickTime and Premiere."),
@@ -21,7 +19,7 @@ FORMATS = {
                      detail="The most compatible video format."),
     "mp4-av1": dict(kind="video", name="MP4", codec="AV1", ext="mp4", video="av1",
                     detail="The smallest files. QuickTime can't play it on M1 and M2 Macs."),
-    "mov-prores": dict(kind="video", name="MOV", codec="ProRes 422", ext="mov", video="prores",
+    "mov-prores": dict(kind="video", name="MOV", codec="ProRes 422", ext="mov", video="prores", audio="pcm",
                        detail="For editing. Very large files."),
     "webm": dict(kind="video", name="WebM", codec="VP9", ext="webm", video="vp9", audio="opus", prefer="vp9.2",
                  detail="For websites. Slow to make. QuickTime can't play it."),
@@ -35,9 +33,9 @@ FORMATS = {
                  detail="Same audio as a WAV, in a smaller file. Opens in Logic Pro."),
     "alac": dict(kind="audio", name="M4A", codec="ALAC", ext="m4a", audio="alac", depths=("16", "24"),
                  detail="Apple Lossless. Keeps the audio in a smaller file for Music and other Apple apps."),
-    "m4a": dict(kind="audio", name="M4A", codec="AAC", ext="m4a", audio="aac", want=AAC,
+    "m4a": dict(kind="audio", name="M4A", codec="AAC", ext="m4a", audio="aac",
                 detail="Compressed. Kept exactly as it is when the source is already AAC."),
-    "opus": dict(kind="audio", name="Opus", codec="Ogg", ext="opus", audio="opus", want=OPUS,
+    "opus": dict(kind="audio", name="Opus", codec="Ogg", ext="opus", audio="opus",
                  detail="Compressed. What YouTube usually uses. Logic Pro can't open it."),
     "mp3": dict(kind="audio", name="MP3", codec="320 kbps", ext="mp3", audio="mp3",
                 detail="Compressed. Plays anywhere."),
@@ -109,20 +107,27 @@ def label(fmt_id, opts):
     return [f["name"], *([f["codec"]] if f["codec"] != f["name"] else []), *words]
 
 
-def selector(fmt_id, surround=False):
-    """Which streams yt-dlp should download."""
-    f, ch = FORMATS[fmt_id], "" if surround else "[audio_channels<=?2]"
-    want = f.get("want") if f["kind"] == "audio" else {"mov-prores": None, "webm": OPUS}.get(fmt_id, AAC)
+def audio_codecs(fmt_id):
+    """The encoder to use, followed by other codecs we can keep unchanged."""
+    f = FORMATS[fmt_id]
+    if f["ext"] == "mp4":
+        return ("aac", "alac")
+    if fmt_id == "webm":
+        return ("opus", "vorbis")
+    return (f["audio"],)
+
+
+def selection(fmt_id, opts):
+    """Select streams in a single yt-dlp pass. Load only Origo's bundled plugin."""
+    video = FORMATS[fmt_id]["kind"] == "video"
+    sort = order(fmt_id, opts.get("resolution"))
     if fmt_id == "gif":
-        return "bv*/b"
-    picks = [f"ba[acodec~='{want}']{ch}"] if want else []
-    audio = "/".join([*picks, f"ba{ch}", "ba"])
-    fallback = f"{audio}/b" if f["kind"] == "audio" else f"bv*+({audio})/b/bv*"
-    if surround and has_surround(fmt_id):
-        # Prefer actual surround over a matching stereo codec, including in combined streams.
-        separate = "ba" if f["kind"] == "audio" else "bv+ba"
-        return f"{separate}[audio_channels>2]/b[audio_channels>2]/{fallback}"
-    return fallback
+        return ["-f", "bv*", *sort]
+    surround = "yes" if opts.get("surround") and has_surround(fmt_id) else "no"
+    target = ",".join(audio_codecs(fmt_id))
+    plugin = f"OrigoAudio:when=after_filter;target={target};surround={surround};video={'yes' if video else 'no'}"
+    return ["--no-plugin-dirs", "--plugin-dirs", str(Path(__file__).resolve().parent), "--use-postprocessor", plugin,
+            "-f", "bv*+ba/bv*" if video else "ba*", *sort]
 
 
 def order(fmt_id, resolution=0):

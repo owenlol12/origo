@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Audio and video downloads prefer lossless streams and compare audio quality before matching the output codec.
+  Origo can replace a video's embedded track with a higher-quality stream.
+- MP4 keeps compatible Apple Lossless tracks and WebM keeps Vorbis tracks without re-encoding them.
+
 ## [1.2.1] - 2026-12-21
 
 ### Fixed
