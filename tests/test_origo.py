@@ -364,6 +364,15 @@ class Offline(unittest.TestCase):
                                                  "scale=2:2:in_color_matrix=bt709", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])[:3]
                 self.assertTrue(all(abs(a - b) <= 6 for a, b in zip(pixel, (32, 192, 64), strict=True)), tuple(pixel))
 
+    def test_hdr_rgb_video_is_labelled_as_what_it_becomes(self):
+        v = {"width": 1280, "height": 720, "pix_fmt": "gbrp10le", "codec_name": "ffv1", "color_transfer": "smpte2084",
+             "color_primaries": "bt2020", "color_space": "gbr"}
+        value = lambda args, flag: args[args.index(flag) + 1]  # noqa: E731
+        for fmt, curve, primaries in (("mp4-h264", "bt709", "bt709"), ("mp4-h265", "smpte2084", "bt2020")):
+            args = media._video_args(fmt, v, 0)
+            self.assertEqual((value(args, "-color_trc"), value(args, "-color_primaries"), value(args, "-colorspace")),
+                             (curve, primaries, "bt709"))
+
     def test_seven_point_one_keeps_every_channel(self):
         src = self.web / "wide.wav"
         tones = "|".join(f"0.2*sin({200 + 100 * n if n != 3 else 60}*2*PI*t)" for n in range(8))
@@ -863,6 +872,17 @@ class Offline(unittest.TestCase):
             full = self.grab("page.html", "original", everything=True)
         self.assertEqual((len(capped["files"]), len(full["files"])), (fetch.GALLERY_LIMIT, 200))
         self.assertIn("Stopped at 50", capped["offers"][0]["text"])
+
+    def test_albums_can_share_filenames(self):
+        fake = self.web / "gallery-dl"  # like the real one, -d keeps a folder per album and -D doesn't
+        fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -d) d=$2; sub=1;; -D) d=$2;; esac; shift; done\n"
+                        "for a in one two; do t=\"$d${sub:+/$a}\"; mkdir -p \"$t\"\n"
+                        f"cp '{self.web}/photo.jpg' \"$t/1.jpg\"; echo \"ORIGO-K \\\"$a\\\"\"; echo \"$t/1.jpg\"; done\n")
+        fake.chmod(0o755)
+        with unittest.mock.patch.dict("os.environ", PATH=f"{self.web}:{app.os.environ['PATH']}"), \
+                unittest.mock.patch.object(tools, "APP", None):
+            job = self.grab("page.html", "original")
+        self.assertEqual([f["name"] for f in job["files"]], ["1.jpg", "1 (2).jpg"], job["error"])
 
     def test_gallery_expansion_skips_saved_images_and_recovers_deleted_ones(self):
         requested = []

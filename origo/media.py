@@ -215,7 +215,7 @@ def _video_args(fmt_id, v, resolution, *, software=False):
         args += ["-vf", ",".join(filters)]
     colour = _colour(dict.fromkeys(("color_primaries", "color_transfer", "color_space"), "bt709") if to_sdr(fmt_id, v) else v)
     fps = constant_fps(v)
-    if _is_rgb(v):
+    if _is_rgb(v) and not to_sdr(fmt_id, v):
         colour = _colour({"color_primaries": "bt709", "color_transfer": "bt709",
                           **{k: x for k, x in v.items() if k in ("color_primaries", "color_transfer") and x != "unknown"},
                           "color_space": "bt709", "color_range": "tv"})
