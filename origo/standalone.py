@@ -23,6 +23,9 @@ class Sparkle(NSObject):
     def start(self):
         bundle = {}
         objc.loadBundle("Sparkle", bundle, bundle_path=str(tools.APP / "Frameworks/Sparkle.framework"))
+        # PyObjC knows Apple's frameworks but not Sparkle, so say that this argument returns an error.
+        objc.registerMetaDataForSelector(b"SPUUpdater", b"startUpdater:",
+                                         {"arguments": {2: {"type": b"^@", "type_modifier": objc._C_OUT}}})
         self.done = threading.Event()
         self.item = self.error = self.restart = None
         controller = bundle["SPUStandardUpdaterController"].alloc()
@@ -70,12 +73,17 @@ def _on_main(work):
     return out["value"]
 
 
-def _run(start):
-    """Run one Sparkle check to its end. It can include a download, so it has no time limit of its own."""
+def ready():
+    """Load Sparkle on first use. The launch test calls this too, so a build that can't update never ships."""
     global _sparkle
     if _sparkle is None:
         _sparkle = _on_main(lambda: Sparkle.alloc().init().start())
-    s = _sparkle
+    return _sparkle
+
+
+def _run(start):
+    """Run one Sparkle check to its end. It can include a download, so it has no time limit of its own."""
+    s = ready()
 
     def go():
         if s.controller.updater().sessionInProgress():

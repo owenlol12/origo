@@ -288,6 +288,13 @@ class App:
                 os._exit(1)
             return
         if TEST_LAUNCH:
+            if tools.APP:
+                try:
+                    from origo import standalone
+                    standalone.ready()
+                except Exception as error:  # noqa: BLE001 - whatever it is, this copy can't update itself
+                    print(f"Sparkle didn't start. {error}", file=sys.stderr, flush=True)
+                    os._exit(1)
             os.write(1, b"ORIGO-READY\n")
             os._exit(0)
         update.keep_current(load_settings, save_settings)
