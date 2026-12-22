@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -41,8 +40,8 @@ def download(cache, *parts):
         path = cache / item["url"].rsplit("/", 1)[1]
         if not path.exists() or digest(path) != item["sha256"]:
             part = path.with_name(path.name + ".part")
-            with urllib.request.urlopen(item["url"], timeout=60) as source, part.open("wb") as out:
-                shutil.copyfileobj(source, out)
+            # The portable Python has no trusted certificates of its own. curl uses the ones in macOS.
+            subprocess.run(["/usr/bin/curl", "-fsSL", "--retry", "3", "-o", str(part), item["url"]], check=True)
             if digest(part) != item["sha256"]:
                 part.unlink()
                 raise SystemExit(f"{item['name']} doesn't match its checksum.")
