@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
 
 - Download Origo as an app and drag it to Applications. It includes everything it needs, so Homebrew is optional.
@@ -114,7 +116,8 @@ The first public version.
 - A see-through native window, equally so in light and dark.
 - Updates for Origo and its downloaders, through Homebrew.
 
-[Unreleased]: https://github.com/owenlol12/origo/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/owenlol12/origo/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/owenlol12/origo/releases/tag/v1.3.0
 [1.2.1]: https://github.com/owenlol12/origo/releases/tag/v1.2.1
 [1.2.0]: https://github.com/owenlol12/origo/releases/tag/v1.2.0
 [1.1.0]: https://github.com/owenlol12/origo/releases/tag/v1.1.0
