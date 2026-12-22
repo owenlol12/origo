@@ -5,8 +5,8 @@
 class Origo < Formula
   desc "Save links or convert files in the exact video, audio or image format you need"
   homepage "https://github.com/owenlol12/origo"
-  url "https://github.com/owenlol12/origo/archive/refs/tags/v1.2.1.tar.gz"
-  sha256 "ebc1d5e78fc624eca8976315b307adc8541afde809b3c6012463f07eed052370"
+  url "https://github.com/owenlol12/origo/archive/refs/tags/v1.3.0.tar.gz"
+  sha256 "2e96d8f4ce3a1db9dfca8c5dc00f5057cd06dd8d394ce8d0beb7e50ff6eb6552"
   license "MIT"
   head "https://github.com/owenlol12/origo.git", branch: "main"
 

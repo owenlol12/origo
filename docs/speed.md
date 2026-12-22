@@ -2,6 +2,29 @@
 
 Measured on an M2 Max Mac on Wi-Fi, in December 2026.
 
+## Origo 1.3.0
+
+The downloaded app's own FFmpeg and cwebp compared with 1.2.1 using Homebrew's, on the same files. Versions took turns, and
+the fastest run of each counts. Another app was using much of the Mac, so small differences mean little.
+
+| Workload | Time compared with 1.2.1 |
+|---|---:|
+| Starting FFmpeg | 9 ms instead of 33 ms |
+| Reading a file's details | 41% less |
+| M4A | 48% less |
+| FLAC, MP3 | 29% less |
+| Apple Lossless | 24% less |
+| ProRes | 19% less |
+| Opus | 17% less |
+| PNG, WebP | 10% and 8% less |
+| H.265 | 7% less |
+| AV1, VP9 (processor time) | 20% and 10% less |
+| H.264 with x264, GIF (processor time) | the same |
+| Starting yt-dlp, gallery-dl (processor time) | 40 ms and 10 ms more |
+
+FLAC and Apple Lossless files decode to the same samples, and the GIFs match byte for byte. The download is 40.2 MB, and the
+app takes 85.2 MB once installed.
+
 ## Origo 1.2.1
 
 Medians of three runs after warming up, alternating versions on the same Mac with FFmpeg 9.1.
