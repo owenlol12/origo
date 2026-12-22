@@ -5,6 +5,7 @@ carries its own helpers, so each copy of Origo has exactly one updater.
 """
 import os
 import threading
+from http.client import HTTPException
 from pathlib import Path
 
 import objc
@@ -110,27 +111,43 @@ def app_path():
 
 
 def outdated():
-    new = downloaders.outdated()
+    """PyPI and Origo's releases are separate, so trouble with one never hides an update from the other."""
+    new, error = [], None
+    try:
+        new = downloaders.outdated()
+    except (downloaders.DownloaderError, OSError, HTTPException, ValueError, LookupError) as e:
+        error = e
     if app_path():
         s = _run(lambda updater: updater.checkForUpdateInformation())
         if s.item:
             version = str(s.item.displayVersionString())
-            update.state["notes"] = {version: str(s.item.itemDescription() or "")}
-            new.insert(0, {"name": "origo", "version": version})
+            new.insert(0, {"name": "origo", "version": version, "notes": str(s.item.itemDescription() or "")})
+    if error and not new:
+        raise update.UpdateError(f"Origo couldn't check for new downloaders. {error}")
     return new
 
 
 def install(new):
     """Called while no job is running. Downloaders first, because they don't need a restart."""
+    failed = []
     for n in new:
         if n["name"] != "origo":
-            downloaders.install(n["name"], n["version"])
+            try:
+                downloaders.install(n["name"], n["version"])
+            except (OSError, HTTPException) as e:  # the network, so the next check can try again
+                failed.append(str(e))
+            except Exception as e:  # noqa: BLE001 - a release that doesn't work here, in whatever way
+                downloaders.REJECTED.add((n["name"], n["version"]))
+                failed.append(str(e))
     update.state["tools"] = downloaders.installed()
     if any(n["name"] == "origo" for n in new):
         s = _run(lambda updater: updater.checkForUpdatesInBackground())
         if not s.restart:
             raise update.UpdateError("Origo couldn't prepare the new version. Download it from the releases page.")
         update.state["restart"] = str(s.item.displayVersionString())
+        update.state["notes"] = {update.state["restart"]: str(s.item.itemDescription() or "")}
+    elif failed:  # a new Origo may be the fix, so offer that first
+        raise update.UpdateError(" ".join(failed))
 
 
 def restart():
@@ -143,5 +160,6 @@ def restart():
 
 
 def release_notes(version):
-    return update.state.get("notes", {}).get(version) or update.notes_for(
+    offered = {n["version"]: n.get("notes") for n in update.state["available"] if n["name"] == "origo"}
+    return offered.get(version) or update.state.get("notes", {}).get(version) or update.notes_for(
         version, (Path(tools.APP) / "Resources/CHANGELOG.md").read_text(encoding="utf-8"))

@@ -118,7 +118,7 @@ def audio_codecs(fmt_id):
 
 
 def selection(fmt_id, opts):
-    """Select streams in a single yt-dlp pass. Load only Origo's bundled plugin."""
+    """Select streams in a single yt-dlp pass, with Origo's plugin beside any the user has."""
     video = FORMATS[fmt_id]["kind"] == "video"
     sort = order(fmt_id, opts.get("resolution"))
     if fmt_id == "gif":
@@ -126,7 +126,7 @@ def selection(fmt_id, opts):
     surround = "yes" if opts.get("surround") and has_surround(fmt_id) else "no"
     target = ",".join(audio_codecs(fmt_id))
     plugin = f"OrigoAudio:when=after_filter;target={target};surround={surround};video={'yes' if video else 'no'}"
-    return ["--no-plugin-dirs", "--plugin-dirs", str(Path(__file__).resolve().parent), "--use-postprocessor", plugin,
+    return ["--plugin-dirs", str(Path(__file__).resolve().parent), "--use-postprocessor", plugin,
             "-f", "bv*+ba/bv*" if video else "ba*", *sort]
 
 

@@ -85,8 +85,8 @@ def probe(path, *, download=None, surround=False):
 def _soundtrack(tracks, target, surround):
     """A single download can contain multiple encodings of the same soundtrack."""
     def role(track):
-        flags = track.get("disposition", {})
-        return (track.get("tags", {}).get("language"),
+        flags, tags = track.get("disposition", {}), track.get("tags", {})
+        return (tags.get("language"), tags.get("title"),
                 *(flags.get(k, 0) for k in ("comment", "visual_impaired", "hearing_impaired", "descriptions")))
 
     def rank(track):
@@ -96,7 +96,8 @@ def _soundtrack(tracks, target, surround):
 
     default = next((t for t in tracks if t.get("disposition", {}).get("default")), tracks[0])
     wanted = role(default)
-    return max((t for t in tracks if role(t) == wanted), key=rank)
+    # A commentary is often an unmarked stereo track beside a surround film, so never go down in channels.
+    return max((t for t in tracks if role(t) == wanted and t.get("channels", 0) >= default.get("channels", 0)), key=rank)
 
 
 def _ratio(text):

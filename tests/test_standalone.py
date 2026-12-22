@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPException
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
@@ -65,7 +66,7 @@ class Standalone(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--ffmpeg-location") + 1], str(self.app / "Helpers"))
         self.assertEqual(cmd[cmd.index("--js-runtimes") + 1], f"quickjs:{self.app / 'Helpers/js'}")
         self.assertEqual(cmd[-2:], ["--", "link"])
-        paths = tools.command(["gallery-dl", "link"])[1].split(":")
+        paths = tools.command(["gallery-dl", "link"])[1].split("\n")
         self.assertEqual([Path(p).name for p in paths], ["gallery-dl-1.32.22.zip", "yt-dlp-2026.12.12.zip"])
         with patch.object(tools, "APP", None):
             self.assertEqual(tools.command(["yt-dlp", "x"]), ["yt-dlp", "x"])
@@ -187,6 +188,38 @@ class Standalone(unittest.TestCase):
             thread.join(3)
             self.assertFalse(thread.is_alive())
             install.assert_not_called()
+
+    def test_a_broken_downloader_never_blocks_origo(self):
+        offer = [{"name": "origo", "version": "1.4.0"}, {"name": "yt-dlp", "version": "2027.1.2"}]
+        item = Mock(displayVersionString=lambda: "1.4.0", itemDescription=lambda: "New things")
+        self.addCleanup(downloaders.REJECTED.clear)
+        with patch.object(downloaders, "install", side_effect=SyntaxError("too new")), \
+                patch.object(standalone, "_run", return_value=Mock(restart=Mock(), item=item)):
+            standalone.install(offer)
+            self.assertEqual(update.state["restart"], "1.4.0")
+            with self.assertRaisesRegex(update.UpdateError, "too new"):
+                standalone.install(offer[1:])
+        with self.pypi():
+            self.assertEqual(downloaders.outdated(), [])  # not again until Origo is reopened
+        with patch.object(downloaders, "outdated", side_effect=OSError("offline")), \
+                patch.object(standalone, "_run", return_value=Mock(item=item)) as run:
+            self.assertEqual(standalone.outdated(), [{**offer[0], "notes": "New things"}])
+            run.return_value.item = None
+            with self.assertRaisesRegex(update.UpdateError, "offline"):
+                standalone.outdated()
+
+    def test_any_failure_leaves_the_updater_usable(self):
+        for error in (SyntaxError("x"), ImportError("x"), HTTPException("x")):
+            with patch.object(standalone, "outdated", side_effect=error):
+                update.check(True, Mock(), scheduled=True)
+            self.assertEqual(update.state["status"], "error")
+            self.assertTrue(jobs.READY.is_set())
+
+    def test_saved_offers_keep_their_release_notes(self):
+        (self.app / "Resources/CHANGELOG.md").write_text("")
+        update.restore({"updateChecked": 1, "updateMode": "suggest", "updateAvailable": [
+            {"name": "origo", "version": "1.4.0", "notes": "New things"}]})
+        self.assertEqual(update.release_notes(), "New things")
 
     def test_restart_goes_through_sparkle_only_when_idle(self):
         block = Mock()

@@ -298,17 +298,24 @@ class Offline(unittest.TestCase):
     def test_download_uses_lossless_track_in_same_language(self):
         src = self.web / "tracks.mkv"
         ff("-i", self.web / "clip.mp4", "-f", "lavfi", "-i", "sine=750:r=48000:d=2",
-           "-map", "0", "-map", "1:a", "-c", "copy", "-c:a:1", "flac", "-metadata:s:a:0", "language=eng",
+           "-map", "0", "-map", "1:a", "-c", "copy", "-c:a:1", "flac", "-ac:a:1", "2", "-metadata:s:a:0", "language=eng",
            "-metadata:s:a:1", "language=eng", "-disposition:a:0", "default", src)
         self.assertEqual(media.probe(src)["audio"]["codec_name"], "aac")  # local files keep their existing behavior
         self.assertEqual(media.probe(src, download="m4a")["audio"]["codec_name"], "flac")
         out = self.saved(src.name, "flac", depth="16")
 
         self.assertEqual(audio_packets(src, "0:a:1"), audio_packets(out))
-        for option in (("-metadata:s:a:1", "language=fra"), ("-disposition:a:1", "comment")):
+        for option in (("-metadata:s:a:1", "language=fra"), ("-disposition:a:1", "comment"),
+                       ("-metadata:s:a:1", "title=Commentary")):
             changed = self.out / "different.mkv"
             ff("-i", src, "-map", "0", "-c", "copy", *option, changed)
             self.assertEqual(media.probe(changed, download="flac")["audio"]["codec_name"], "aac")
+
+    def test_an_unmarked_stereo_track_never_replaces_surround(self):
+        film = {"index": 1, "codec_name": "ac3", "channels": 6, "disposition": {"default": 1}, "tags": {"language": "eng"}}
+        other = {"index": 2, "codec_name": "flac", "channels": 2, "disposition": {}, "tags": {"language": "eng"}}
+        self.assertIs(media._soundtrack([film, other], ("aac",), False), film)
+        self.assertEqual(media._soundtrack([film, {**other, "channels": 6}], ("aac",), False)["index"], 2)
 
     def test_compatible_video_soundtracks_keep_their_encoded_packets(self):
         for fmt, video, audio in (("mp4-h264", "libx264", "alac"), ("webm", "libvpx-vp9", "vorbis")):
@@ -1250,6 +1257,19 @@ class FormatSelection(unittest.TestCase):
         self.assertEqual(self.selected("m4a", [low, high], [{**low, "abr": 130}, {**high, "abr": 129}, {**video, "quality": 9}],
                                        [video, stream_info("estimate", acodec="opus", filesize=64000)]),
                          ["high", "high", "estimate"])
+
+    def test_previews_and_unknown_bitrates_never_win(self):
+        full = stream_info("full", acodec="mp3", abr=128, quality=-1)
+        preview = stream_info("preview", acodec="aac", abr=256, quality=5, preference=-10)
+        slower = stream_info("slower", acodec="flac", preference=-1)
+        self.assertEqual(self.selected("mp3", [full, preview], [full, {**preview, "acodec": "flac"}], [full, slower]),
+                         ["full", "full", "slower"])
+        video = stream_info("main", vcodec="h264", acodec="aac", width=1920, height=1080, tbr=5000)
+        poor = stream_info("poor", acodec="aac", abr=48)
+        self.assertEqual(self.selected("mp4-h264", [video, poor], [video, {**poor, "acodec": "flac"}]), ["main", "main+poor"])
+
+    def test_the_users_own_plugins_still_load(self):
+        self.assertNotIn("--no-plugin-dirs", selection("wav", {}))
 
     def test_copy_compatible_audio_and_only_downmix_when_needed(self):
         for fmt, codec in (("m4a", "aac"), ("opus", "opus"), ("mp3", "mp3"), ("webm", "opus"),

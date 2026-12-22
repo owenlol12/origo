@@ -45,7 +45,7 @@ def command(cmd):
         if name == "yt-dlp":
             args = ["--ffmpeg-location", str(APP / "Helpers"), "--no-js-runtimes",
                     "--js-runtimes", f"quickjs:{APP / 'Helpers/js'}", *args]
-        return [str(APP / "MacOS/downloader"), os.pathsep.join(map(str, paths)), DOWNLOADERS[name], *args]
+        return [str(APP / "MacOS/downloader"), "\n".join(map(str, paths)), DOWNLOADERS[name], *args]
     helper = APP / "Helpers" / name
     return [str(helper), *args] if helper.is_file() else cmd
 

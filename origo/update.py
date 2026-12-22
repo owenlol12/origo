@@ -178,8 +178,13 @@ def check(install, save=None, *, scheduled=False):
         return
     try:
         state.update(status="checking", text="Checking for updates…")
-        if source := _standalone():
-            return _check_standalone(source, install, save, scheduled)
+        if tools.APP:
+            try:
+                return _check_standalone(_standalone(), install, save, scheduled)
+            except (UpdateError, DownloaderError):
+                raise
+            except Exception as e:  # noqa: BLE001 - PyObjC, Sparkle and PyPI can fail in many ways, and none may end the schedule
+                raise UpdateError(str(e)) from e
         # An explicit install still rechecks the formulae and pins, but needn't fetch the same tap twice.
         if not (install and state["available"] and 0 <= time.time() - state["checked"] < 300):
             brew("update", "--quiet")

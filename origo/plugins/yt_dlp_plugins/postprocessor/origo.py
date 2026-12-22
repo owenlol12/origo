@@ -35,8 +35,10 @@ class OrigoAudioPP(PostProcessor):
                 f.get("acodec"), ext=f.get("ext"), target=self.target, surround=self.surround,
                 channels=f.get("audio_channels"), rate=f.get("asr"), depth=f.get("audio_bit_depth") or f.get("bits_per_sample"),
                 bitrate=bitrate, quality=quality)
+            # Sites mark previews and damaged streams -10 or lower. Small differences only mean a slower server.
+            usable = min(f.get("preference") or 0, -9)
             # Avoid fetching another file if the selected video already carries equivalent sound.
-            return (languages.get(f.get("language"), -1), sound, f is picture, separate)
+            return (usable, languages.get(f.get("language"), -1), sound, f is picture, separate)
 
         # Only compare extractor quality tiers between audio-only renditions. A combined
         # stream's quality and total bitrate describe the picture, not its soundtrack.
@@ -50,6 +52,11 @@ class OrigoAudioPP(PostProcessor):
             combined.append(separate.pop())
         combined.sort(key=rank)
         best = combined[-1]
+        if picture in combined and best is not picture and not picture.get("abr"):
+            # The video's own bitrate is unknown, not zero. Only a track that's better in another way replaces it.
+            ours, theirs = rank(picture), rank(best)
+            if (ours[:2], ours[2][:3]) == (theirs[:2], theirs[2][:3]) and not theirs[2][1]:
+                best = picture
         if not self.video:
             info["formats"] = [*separate, *combined]
         elif picture is not None and best is not picture:

@@ -201,7 +201,7 @@ def check(app):
         raise SystemExit("The app isn't portable:\n" + "\n".join(problems))
 
     # Move it somewhere new, hide Homebrew from it and run every part.
-    with tempfile.TemporaryDirectory(prefix="origo app ") as temp:
+    with tempfile.TemporaryDirectory(prefix="origo: app ") as temp:
         moved = Path(temp).resolve() / "Origo.app"
         run("ditto", app, moved)
         tools.APP = moved / "Contents"

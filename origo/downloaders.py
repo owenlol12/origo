@@ -18,6 +18,7 @@ from . import __version__, formats, storage, tools
 
 LIMIT = 32 * 1024 * 1024  # the largest wheel is about 3 MB
 HOST = "https://files.pythonhosted.org/"
+REJECTED = set()  # (name, version) that didn't work here. Trying again waits until Origo is reopened.
 
 
 class DownloaderError(Exception):
@@ -71,7 +72,9 @@ def outdated():
     new = []
     for name in tools.DOWNLOADERS:
         version = _release(name)["info"]["version"]
-        if re.fullmatch(r"\d+(\.\d+)*", version) and _numbers(version) > tools.archives(name)[-1][0]:
+        if (name, version) in REJECTED or not re.fullmatch(r"\d+(\.\d+)*", version):
+            continue
+        if _numbers(version) > tools.archives(name)[-1][0]:
             new.append({"name": name, "version": version})
     return new
 
