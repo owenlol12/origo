@@ -1,0 +1,2 @@
+# Sparkle's public key, which every copy of the app carries to check updates. The private key is never in this repository.
+8e046962222ca80bd029b67bcd2c1743eb765258:packaging/Origo.spec:generic-api-key:41

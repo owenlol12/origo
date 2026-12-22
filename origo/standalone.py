@@ -21,14 +21,14 @@ class Sparkle(NSObject):
     Sparkle checks the feed's and the disk image's EdDSA signatures, and the new app's code signature.
     """
     def start(self):
-        bundle = {}
-        objc.loadBundle("Sparkle", bundle, bundle_path=str(tools.APP / "Frameworks/Sparkle.framework"))
+        # Scanning for its classes would take half a second on the main thread, and only one is needed.
+        objc.loadBundle("Sparkle", {}, bundle_path=str(tools.APP / "Frameworks/Sparkle.framework"), scan_classes=False)
         # PyObjC knows Apple's frameworks but not Sparkle, so say that this argument returns an error.
         objc.registerMetaDataForSelector(b"SPUUpdater", b"startUpdater:",
                                          {"arguments": {2: {"type": b"^@", "type_modifier": objc._C_OUT}}})
         self.done = threading.Event()
         self.item = self.error = self.restart = None
-        controller = bundle["SPUStandardUpdaterController"].alloc()
+        controller = objc.lookUpClass("SPUStandardUpdaterController").alloc()
         self.controller = controller.initWithStartingUpdater_updaterDelegate_userDriverDelegate_(False, self, None)
         ok, error = self.controller.updater().startUpdater_(None)
         if not ok:
