@@ -49,3 +49,13 @@ jobs:
           .venv/bin/pyinstaller --noconfirm packaging/Origo.spec
           codesign --verify --deep --strict dist/Origo.app
           .venv/bin/python -c 'from pathlib import Path; from origo.update import test_launch; test_launch(Path("dist/Origo.app").resolve())'
+  standalone:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Signed for this machine only. Releases are signed and notarized on the maintainer's Mac.
+      - name: Build and check the standalone app
+        run: packaging/standalone/build.sh

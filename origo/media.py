@@ -66,7 +66,7 @@ def _pcm_header(source):
 
 
 def probe(path, *, download=None, surround=False):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+    r = subprocess.run(tools.command(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]),
                        capture_output=True, text=True)
     data = json.loads(r.stdout or "{}")
     streams = data.get("streams", [])

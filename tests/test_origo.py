@@ -7,6 +7,7 @@ import functools
 import http.server
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -27,6 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 from origo import archive, docs, fetch, jobs, media, tools, update  # noqa: E402
 from origo.formats import FORMATS, clean, selection  # noqa: E402
+
+if built := os.environ.get("ORIGO_TEST_APP"):  # try a finished standalone app's helpers instead of the ones on PATH
+    tools.APP = Path(built).resolve() / "Contents"
 
 
 def ff(*args):
@@ -740,7 +744,8 @@ class Offline(unittest.TestCase):
         fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -D ] && d=$2; shift; done\nmkdir -p \"$d\"\n"
                         f"for i in $(seq 200); do cp '{self.web}/photo.jpg' \"$d/$i.jpg\"; echo \"$d/$i.jpg\"; done\n")
         fake.chmod(0o755)
-        with unittest.mock.patch.dict("os.environ", PATH=f"{self.web}:{app.os.environ['PATH']}"):
+        with unittest.mock.patch.dict("os.environ", PATH=f"{self.web}:{app.os.environ['PATH']}"), \
+                unittest.mock.patch.object(tools, "APP", None):
             capped = self.grab("page.html", "original")
             full = self.grab("page.html", "original", everything=True)
         self.assertEqual((len(capped["files"]), len(full["files"])), (fetch.GALLERY_LIMIT, 200))
@@ -1110,6 +1115,7 @@ class Offline(unittest.TestCase):
                     "info": json.dumps({"formulae": [{"name": "yt-dlp", "full_name": "yt-dlp", "outdated": True,
                                                       "pinned": False, "versions": {"stable": "2"}, "revision": 0}]})}.get(args[0], "")
         with unittest.mock.patch.object(update, "brew", brew), unittest.mock.patch.dict(jobs.THREADS, {"busy": 0}):
+            self.enterContext(unittest.mock.patch.object(tools, "APP", None))
             t = threading.Thread(target=update.check, args=(True,))
             t.start()
             self.wait_until(lambda: update.state["status"] == "updating")

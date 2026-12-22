@@ -2,19 +2,23 @@
 # Each code change goes through a pull request and the required checks. See CONTRIBUTING.md.
 set -eu
 cd "$(dirname "$0")/.."
-usage() { echo "Usage: packaging/release.sh {prepare|formula|publish} 1.2.0" >&2; exit 1; }
+usage() { echo "Usage: packaging/release.sh {prepare|draft|publish|formula} 1.2.0" >&2; exit 1; }
+fail() { echo "$1" >&2; exit 1; }
 [ "$#" -eq 2 ] || usage
 step=$1
 version=$2
 branch=$(git branch --show-current)
 repo=https://github.com/owenlol12/origo
+image=dist/standalone/Origo-$version.dmg
+extra=dist/standalone/Origo-$version-sources.tar
+feed=dist/standalone/feed/appcast.xml
 case "$step" in
   prepare|formula)
-    [ -n "$branch" ] && [ "$branch" != main ] || { echo "Use a release branch." >&2; exit 1; }
+    [ -n "$branch" ] && [ "$branch" != main ] || fail "Use a release branch."
     ;;
-  publish)
-    [ "$branch" = main ] && [ -z "$(git status --porcelain)" ] || { echo "Use a clean main." >&2; exit 1; }
-    [ "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)" ] || { echo "Update main." >&2; exit 1; }
+  draft|publish)
+    [ "$branch" = main ] && [ -z "$(git status --porcelain)" ] || fail "Use a clean main."
+    [ "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)" ] || fail "Update main."
     ;;
   *) usage ;;
 esac
@@ -30,24 +34,55 @@ fi
 
 [ "$version" = "$(sed -n 's/^__version__ = "\(.*\)"/\1/p' origo/__init__.py)" ] || usage
 git merge-base --is-ancestor "refs/tags/v$version" HEAD
-archive=$(mktemp)
-trap 'rm -f "$archive"' EXIT
-url="$repo/archive/refs/tags/v$version.tar.gz"
-curl -fsSL --retry 3 -o "$archive" "$url"
-[ -s "$archive" ] || { echo "The release archive is empty." >&2; exit 1; }
-gzip -t "$archive"
-tar -tzf "$archive" >/dev/null
-tar -xOzf "$archive" "origo-$version/origo/__init__.py" | cmp - origo/__init__.py
-sha=$(shasum -a 256 "$archive")
-sha=${sha%% *}
-if [ "$step" = formula ]; then
-  sed -i '' -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" Formula/origo.rb
-  echo "Commit Formula/origo.rb and merge through a checked pull request."
+digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
+uploaded() { gh release view "v$version" --repo owenlol12/origo --json isDraft,assets --jq "$1"; }
+
+if [ "$step" = draft ]; then
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/v$version^{commit}")" ] || fail "Check out the tagged commit."
+  notes=$(awk -v v="## [$version] - " 'index($0, v) == 1 {on=1; next} /^## / || /^\[.*\]: / {on=0} on' CHANGELOG.md)
+  [ -n "$notes" ] || fail "Add release notes to CHANGELOG.md first."
+  # Only a download that Apple has notarized may go out.
+  xcrun stapler validate "$image"
+  spctl --assess --type open --context context:primary-signature "$image"
+  rm -rf "${feed%/*}"
+  mkdir -p "${feed%/*}" build/standalone/sparkle
+  ln "$image" "${feed%/*}/"
+  printf '%s\n' "$notes" | sed -e 's/^### //' -e 's/\*\*//g' > "${feed%/*}/Origo-$version.txt"
+  tar -xJf build/standalone/cache/Sparkle-*.tar.xz -C build/standalone/sparkle
+  build/standalone/sparkle/bin/generate_appcast --account io.github.owenlol12.origo --embed-release-notes \
+    --maximum-deltas 0 --download-url-prefix "$repo/releases/download/v$version/" --link "$repo" "${feed%/*}"
+  grep -q 'sparkle:edSignature=' "$feed" || fail "The feed isn't signed."
+  build/standalone/sparkle/bin/sign_update --account io.github.owenlol12.origo --verify "$feed"
+  printf '%s\n' "$notes" | gh release create "v$version" --repo owenlol12/origo --draft --verify-tag \
+    --title "Origo $version" --notes-file - "$image" "$extra" "$feed"
+  echo "Check the draft, then run packaging/release.sh publish $version"
   exit 0
 fi
 
-grep -Fqx "  url \"$url\"" Formula/origo.rb
-grep -Fqx "  sha256 \"$sha\"" Formula/origo.rb
-notes=$(awk -v v="## [$version] - " 'index($0, v) == 1 {on=1; next} /^## / || /^\[.*\]: / {on=0} on' CHANGELOG.md)
-[ -n "$notes" ] || { echo "Add release notes to CHANGELOG.md first." >&2; exit 1; }
-printf '%s\n' "$notes" | gh release create "v$version" --repo owenlol12/origo --verify-tag --title "Origo $version" --notes-file -
+if [ "$step" = publish ]; then
+  [ "$(uploaded .isDraft)" = true ] || fail "Create the draft first."
+  for file in "$image" "$extra" "$feed"; do
+    [ "$(uploaded ".assets[] | select(.name == \"${file##*/}\") | .digest")" = "sha256:$(digest "$file")" ] \
+      || fail "${file##*/} doesn't match its upload."
+  done
+  gh release edit "v$version" --repo owenlol12/origo --draft=false --latest
+  curl -fsSL --retry 5 --retry-all-errors "$repo/releases/latest/download/appcast.xml" | cmp - "$feed"
+  echo "The standalone app is out. Create a branch and run packaging/release.sh formula $version"
+  exit 0
+fi
+
+folder=$(mktemp -d)
+trap 'rm -rf "$folder"' EXIT
+archive=$folder/source.tar.gz
+url="$repo/archive/refs/tags/v$version.tar.gz"
+curl -fsSL --retry 3 -o "$archive" "$url"
+[ -s "$archive" ] || fail "The release archive is empty."
+gzip -t "$archive"
+tar -tzf "$archive" >/dev/null
+tar -xOzf "$archive" "origo-$version/origo/__init__.py" | cmp - origo/__init__.py
+curl -fsSL --retry 3 -o "$folder/Origo.dmg" "$repo/releases/download/v$version/Origo-$version.dmg"
+hdiutil verify -quiet "$folder/Origo.dmg"
+sed -i '' -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$(digest "$archive")\"|" Formula/origo.rb
+mkdir -p Casks
+sed -e '1,2d' -e "s/VERSION/$version/" -e "s/SHA256/$(digest "$folder/Origo.dmg")/" packaging/standalone/origo-app.rb > Casks/origo-app.rb
+echo "Commit Formula/origo.rb and Casks/origo-app.rb, and merge through a checked pull request."

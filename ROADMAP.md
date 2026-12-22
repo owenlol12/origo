@@ -18,7 +18,6 @@ Ideas, roughly in order. Nothing here is promised.
 
 - Filename templates
 - Splitting a PDF, and making one smaller
-- A signed and notarised download, for people without Homebrew. This needs a paid Apple Developer account.
 
 ## Not planned
 

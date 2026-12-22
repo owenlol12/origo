@@ -13,6 +13,8 @@ from Foundation import NSURL
 from PyObjCTools import AppHelper
 from webview.platforms.cocoa import BrowserView
 
+from . import tools
+
 try:
     import UserNotifications as UN
 except ImportError:
@@ -136,6 +138,8 @@ def _menus(target):
     for n, i in enumerate((item("Check for Updates…", "check_updates"), AppKit.NSMenuItem.separatorItem(),
                            item("Settings…", "settings", ","))):
         app.insertItem_atIndex_(i, n + 1)
+    if tools.APP:  # the parts that come with it have licences of their own
+        app.insertItem_atIndex_(item("Third-Party Licences", "licences"), 1)
     file = AppKit.NSMenu.alloc().initWithTitle_("File")
     for i in (item("New Links", "links", "n"), item("Choose Files…", "files", "o"), AppKit.NSMenuItem.separatorItem(),
               item("Open Folder", "open_folder", "o", shift=True), item("Clear Finished", "clear", "k")):

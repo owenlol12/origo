@@ -14,7 +14,20 @@ Every file says what it really is: codec, resolution, frame rate, bit depth, and
 
 ## Install
 
-You need an Apple silicon Mac and [Homebrew](https://brew.sh). Origo is built and tested on macOS 27. It should run on macOS 14 and later, without Liquid Glass buttons before macOS 26.
+You need an Apple silicon Mac. Origo is built and tested on macOS 27. It should run on macOS 14 and later, without Liquid Glass buttons before macOS 26.
+
+**Download the app.** Get the DMG from the [latest release](https://github.com/owenlol12/origo/releases/latest), open it and
+drag Origo to Applications. Everything it needs is inside, and it keeps itself up to date.
+
+**Or let Homebrew install that same app.**
+
+```bash
+brew tap owenlol12/origo https://github.com/owenlol12/origo
+brew install --cask owenlol12/origo/origo-app
+```
+
+**Or build it with Homebrew.** This copy shares FFmpeg and the downloaders with the rest of your Mac, and updates through
+Homebrew. If you installed Origo before 1.3.0, you have this one. It keeps updating as before.
 
 ```bash
 brew tap owenlol12/origo https://github.com/owenlol12/origo
@@ -22,13 +35,15 @@ brew install owenlol12/origo/origo
 origo
 ```
 
-To keep it in your Applications folder too:
+Install only one of them, or Finder lists Origo twice. To move from the Homebrew build to the app, run
+`brew uninstall --formula origo` and delete the `/Applications/Origo.app` link before installing it.
+Your settings and history stay. To keep the Homebrew build in your Applications folder:
 
 ```bash
 ln -sfn "$(brew --prefix)/opt/origo/Origo.app" /Applications/Origo.app
 ```
 
-Homebrew builds the app on your Mac, which takes about a minute. The full name on the second line tells Homebrew to trust this one formula.
+Homebrew builds that copy on your Mac, which takes about a minute. The full name tells Homebrew to trust this one formula or cask.
 
 ## What it does
 
@@ -79,8 +94,8 @@ Review the selection and output format in Origo before converting.
 
 ## Updates
 
-Choose **Settings → Updates**. Origo checks through Homebrew only while the app is open.
-The same choice covers Origo, yt-dlp and gallery-dl. Homebrew pins are respected.
+Choose **Settings → Updates**. Origo checks only while the app is open.
+The same choice covers Origo, yt-dlp and gallery-dl.
 
 | Mode | What happens |
 |---|---|
@@ -89,20 +104,26 @@ The same choice covers Origo, yt-dlp and gallery-dl. Homebrew pins are respected
 | **Manual** | Waits for **Check now** or **Origo → Check for Updates…**. Choose **Update now** to install. |
 
 In **Suggest updates**, choose **What’s new** to read the release notes before installing.
-The notes come from the Homebrew tap. Settings also shows the notes for the current or offered version.
-
+Settings also shows the notes for the current or offered version.
 When an app update is ready, choose **Restart now** or reopen Origo when you're ready.
-Homebrew switches the Applications link to the new version. Starting in 1.2.0, Origo checks
+Your files, settings and saved history stay in place. Downloader updates take effect without a restart.
+
+**The downloaded app** updates with [Sparkle](https://sparkle-project.org) from this repository's releases. The list of
+updates and each download must carry Origo's signature. New versions of yt-dlp and gallery-dl come from
+[PyPI](https://pypi.org), where their authors publish them. Origo checks each one's checksum and tries it before using it,
+and otherwise keeps the one it has.
+
+**The Homebrew build** updates through Homebrew, and respects its pins. Homebrew switches the Applications link to the new version. Starting in 1.2.0, Origo checks
 the new app’s version and signature and opens it in a hidden window with a temporary profile.
 If that launch check fails, Origo restores the previous version through Homebrew and skips automatic
 retries of the failed version. If another copy is running or Homebrew cannot safely isolate the failed
 version, both copies are kept. The check covers in-app updates and runs before restart.
 Once the new window opens normally, Origo asks Homebrew to remove the previous version.
-Your files, settings and saved history stay in place. Downloader updates take effect without a restart.
 
 ## Privacy
 
-Origo has no accounts, tracking or server. Downloads contact sites and their media hosts. Updates use Homebrew.
+Origo has no accounts, tracking or server. Downloads contact sites and their media hosts.
+Update checks contact GitHub and PyPI, or Homebrew's servers for the Homebrew build. They send no information about you.
 If you choose **Use my login from**, the downloaders read that browser's cookies to sign in to the site in your link. It's off by default.
 
 Origo saves settings, previews and up to 200 finished jobs in `~/Library/Application Support/Origo`.
@@ -125,12 +146,14 @@ Anything else may break a site's terms or copyright law.
 If enabled, turn off **Finder Quick Action** first. This removes the unmodified
 `~/Library/Services/Convert with Origo.workflow`. Origo leaves edited actions alone.
 
+Drag Origo from Applications to the Trash. If Homebrew installed it, use the matching command instead.
+
 ```bash
-brew uninstall origo
-brew untap owenlol12/origo
-rm -f /Applications/Origo.app
-rm -rf ~/Library/Application\ Support/Origo
+brew uninstall --cask --zap origo-app                             # the app. This also removes its settings and history
+brew uninstall --formula origo && rm -f /Applications/Origo.app   # the Homebrew build and its link
 ```
+
+Settings and history are in `~/Library/Application Support/Origo`.
 
 ## Contributing
 
@@ -140,6 +163,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), and [ROADMAP.md](ROADMAP.md) for ideas. 
 
 Origo is a small layer over [yt-dlp](https://github.com/yt-dlp/yt-dlp), [gallery-dl](https://github.com/mikf/gallery-dl),
 [FFmpeg](https://ffmpeg.org), [libwebp](https://developers.google.com/speed/webp), [pywebview](https://pywebview.flowrl.com)
-and [PyObjC](https://pyobjc.readthedocs.io). It runs the first four as separate programs, installed by Homebrew under their own licences.
+and [PyObjC](https://pyobjc.readthedocs.io). It runs the first four as separate programs, under their own licences.
 
-[MIT licence](LICENSE)
+Origo's own code is under the [MIT licence](LICENSE). The downloaded app also contains other people's work, listed under
+**Origo → Third-Party Licences**. Its FFmpeg includes x264 and is GPL-2.0-or-later, and gallery-dl is GPL-2.0-only.
+Each release includes their exact source, and [packaging/standalone](packaging/standalone) has the scripts that build them.

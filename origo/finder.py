@@ -37,23 +37,37 @@ def enabled():
         return False
 
 
+def _target():
+    """The app an unedited action opens. Another copy of Origo may have installed it. None if it isn't ours to change."""
+    contents = ACTION / "Contents"
+    try:
+        if ACTION.is_symlink() or contents.is_symlink() or set(ACTION.iterdir()) != {contents}:
+            return None
+        found = {p.name: p.read_bytes() for p in contents.iterdir() if not p.is_symlink()}
+        app = plistlib.loads(found["document.wflow"])["actions"][0]["action"]["ActionParameters"]["appPath"]
+        return Path(app) if found == _files(app) and Path(app).name == "Origo.app" else None
+    except (OSError, ValueError, LookupError, TypeError, plistlib.InvalidFileException):
+        return None
+
+
 def configure(enable, app):
     """Install atomically. Never replace another service or delete edits made in Automator."""
     files = _files(app)
     contents = ACTION / "Contents"
-    if os.path.lexists(ACTION):
-        if (ACTION.is_symlink() or contents.is_symlink() or not contents.is_dir()
-                or set(ACTION.iterdir()) != {contents} or {p.name for p in contents.iterdir()} != set(files)
-                or any((contents / name).is_symlink() or (contents / name).read_bytes() != data for name, data in files.items())):
+    exists = os.path.lexists(ACTION)
+    if exists:
+        target = _target()
+        if not target:
             raise ValueError(f"An edited or unrelated {TITLE} action already exists. Check ~/Library/Services.")
-        if not enable:
+        if not enable or target != app:  # turning it on again points it at the copy that's open
             for name in files:
                 (contents / name).unlink()
             contents.rmdir()
             ACTION.rmdir()
-    elif enable:
+            exists = False
+    if enable and not exists:
         if not (app / "Contents/MacOS/Origo").is_file():
-            raise ValueError("Install Origo with Homebrew to enable its Finder action.")
+            raise ValueError("Install Origo before turning on its Finder action.")
         ACTION.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ACTION.parent) as temp:
             staged = Path(temp) / ACTION.name
@@ -62,3 +76,10 @@ def configure(enable, app):
                 (staged / "Contents" / name).write_bytes(data)
             staged.rename(ACTION)
     return enabled()
+
+
+def repair(app):
+    """Point an unedited action at this copy if the one it opens is gone, for example after leaving Homebrew."""
+    target = _target()
+    if target and target != app and not (target / "Contents/MacOS/Origo").exists():
+        configure(True, app)

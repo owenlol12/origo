@@ -1,6 +1,7 @@
-"""Keeping Origo and its downloaders current, through Homebrew.
+"""Keeping Origo and its downloaders current.
 
-Homebrew fetches each new version over HTTPS, checks it against the checksum in its formula, and installs it.
+The standalone app updates through standalone.py. Every other copy uses Homebrew, which fetches each new version over
+HTTPS, checks it against the checksum in its formula, and installs it.
 Sites change often, so a current yt-dlp matters more than anything else here.
 """
 import json
@@ -17,7 +18,8 @@ from pathlib import Path
 
 from AppKit import NSRunningApplication
 
-from . import __version__, jobs
+from . import __version__, jobs, tools
+from .downloaders import DownloaderError
 
 BUNDLE_ID = "io.github.owenlol12.origo"
 TAP = "owenlol12/origo"
@@ -54,6 +56,14 @@ def brew(*args, timeout=1800):
     return r.stdout
 
 
+def _standalone():
+    """The other updater, if this copy carries its own helpers."""
+    if not tools.APP:
+        return None
+    from . import standalone
+    return standalone
+
+
 def installed():
     """{name: version} for the parts that Homebrew installed on this Mac."""
     found = {}
@@ -84,6 +94,14 @@ def running_keg():
     if keg.parts[-3:-1] == ("Cellar", "origo") and _published(keg):
         return keg
     return None
+
+
+def app_path():
+    """The path that stays the same across updates, for the Finder action. None if this copy isn't installed."""
+    if source := _standalone():
+        return source.app_path()
+    keg = running_keg()
+    return keg and keg.parents[2] / "opt/origo/Origo.app"
 
 
 def _linked(keg):
@@ -160,6 +178,8 @@ def check(install, save=None, *, scheduled=False):
         return
     try:
         state.update(status="checking", text="Checking for updates…")
+        if source := _standalone():
+            return _check_standalone(source, install, save, scheduled)
         # An explicit install still rechecks the formulae and pins, but needn't fetch the same tap twice.
         if not (install and state["available"] and 0 <= time.time() - state["checked"] < 300):
             brew("update", "--quiet")
@@ -189,11 +209,30 @@ def check(install, save=None, *, scheduled=False):
             state["checked"] = time.time()
             if save:
                 save({"updateChecked": state["checked"], "updateAvailable": state["available"]})
-    except (UpdateError, OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException, subprocess.TimeoutExpired) as e:
+    except (UpdateError, DownloaderError, OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException,
+            subprocess.TimeoutExpired) as e:
         state.update(status="error", text=f"Couldn't update. {e}"[:300])
     finally:
         jobs.READY.set()
         _busy.release()
+
+
+def _check_standalone(source, install, save, scheduled):
+    """The same offer and consent rules as below, without Homebrew."""
+    offered, new = state["available"], source.outdated()
+    state.update(available=new, tools=source.downloaders.installed())
+    if new and install and (scheduled or not offered or offered == new):
+        state.update(status="updating", text="Waiting for the current jobs to finish…")
+        jobs.pause_when_idle(_wake if scheduled else _stopping)
+        if not (_stopping.is_set() or scheduled and _wake.is_set()):
+            state.update(text=f"Installing {_list(new)}…")
+            source.install(new)
+            state["available"] = []
+    state.update(status="idle", text=_summary())
+    if not (_stopping.is_set() or scheduled and _wake.is_set()):
+        state["checked"] = time.time()
+        if save:
+            save({"updateChecked": state["checked"], "updateAvailable": state["available"]})
 
 
 def _install(new, keg, scheduled, save):
@@ -227,6 +266,8 @@ def _install(new, keg, scheduled, save):
 
 def tidy():
     """Only the successfully opened, linked app may retire its predecessor."""
+    if tools.APP:  # Sparkle replaces the app in place
+        return
     keg = running_keg()
     if not keg or _linked(keg) != keg or keg.name.split("_")[0] != __version__:
         return
@@ -247,6 +288,13 @@ def restart_target():
     return _verify(keg, state["restart"])
 
 
+def restart():
+    """Quit into the new version. Homebrew's is a separate folder, so return the app to open once Origo has quit."""
+    if source := _standalone():
+        return source.restart()
+    return restart_target()
+
+
 def _list(new):
     return " and ".join(f"{'Origo' if n['name'] == 'origo' else n['name']} {n['version']}" for n in new)
 
@@ -255,18 +303,24 @@ def release_notes():
     """Show the same notes as the tagged release, straight from the tap updated by Homebrew."""
     version = state["restart"] or next((n["version"] for n in state["available"] if n["name"] == "origo"), __version__)
     version = version.split("_")[0]
+    if source := _standalone():
+        return source.release_notes(version)
     try:
         tap = Path(brew("--repository", TAP, timeout=10).strip())
         if tap.is_absolute():
-            change = (tap / "CHANGELOG.md").read_text(encoding="utf-8")
-            for section in re.split(r"^## ", change, flags=re.M):
-                title, _, body = section.partition("\n")
-                if title.startswith(f"[{version}] - "):
-                    notes = re.split(r"^\[.+?\]: ", body, maxsplit=1, flags=re.M)[0]
-                    return notes.replace("### ", "").replace("**", "").strip()
+            return notes_for(version, (tap / "CHANGELOG.md").read_text(encoding="utf-8"))
     except (UpdateError, OSError, UnicodeError, subprocess.TimeoutExpired):
         pass
     return "Release notes are unavailable in this Homebrew tap."
+
+
+def notes_for(version, changelog):
+    for section in re.split(r"^## ", changelog, flags=re.M):
+        title, _, body = section.partition("\n")
+        if title.startswith(f"[{version}] - "):
+            notes = re.split(r"^\[.+?\]: ", body, maxsplit=1, flags=re.M)[0]
+            return notes.replace("### ", "").replace("**", "").strip()
+    return f"There are no release notes for {version}."
 
 
 def _summary():

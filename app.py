@@ -20,7 +20,7 @@ from pathlib import Path
 import webview
 from webview.dom import DOMEventHandler
 
-from origo import finder, jobs, mac, storage, update
+from origo import finder, jobs, mac, storage, tools, update
 from origo.fetch import BROWSERS
 from origo.formats import FORMATS, clean, public
 
@@ -138,7 +138,7 @@ def start_conversions(data):
 
 
 def what_to_make(data):
-    missing = [t for t in TOOLS if not shutil.which(t)]
+    missing = [t for t in TOOLS if not tools.APP and not shutil.which(t)]
     if missing:
         raise ValueError(f"Origo needs {' and '.join(missing)}. In Terminal, run: brew reinstall origo")
     fmt_id = data.get("format")
@@ -167,6 +167,9 @@ class Api:
 
     def begin(self):
         files, self._waiting = as_files(self._waiting), None
+        with contextlib.suppress(ValueError, OSError):
+            if not TEST_LAUNCH and (installed := update.app_path()):
+                finder.repair(installed)
         return {"formats": public(), "settings": load_settings(), "files": files, "home": str(Path.home()),
                 "finder": finder.enabled()}
 
@@ -174,10 +177,11 @@ class Api:
         self._page_ready.set()
 
     def finder_action(self, enable):
-        keg = update.running_keg()
-        if not keg:
-            raise ValueError("Open the Homebrew version of Origo to manage the Finder action.")
-        return finder.configure(bool(enable), keg.parents[2] / "opt/origo/Origo.app")
+        app = update.app_path()
+        if not app:
+            raise ValueError("Move Origo to your Applications folder and open it from there first." if tools.APP else
+                             "Open an installed copy of Origo to manage the Finder action.")
+        return finder.configure(bool(enable), app)
 
     def jobs(self, known=()):
         return list(jobs.public_jobs(known).items())  # a list, because the page doesn't get a dict's order
@@ -230,8 +234,9 @@ class Api:
         threading.Thread(target=update.check, args=(bool(install), save_settings), daemon=True).start()
 
     def restart(self):
-        self._restart = update.restart_target()
-        mac.quit_app()
+        self._restart = update.restart()
+        if self._restart:  # otherwise Sparkle quits and reopens Origo
+            mac.quit_app()
 
     def pick_folder(self):
         start = load_settings()["outDir"]
@@ -291,6 +296,8 @@ class App:
         """A toolbar button or menu item. Most belong to the page, which knows what's on screen."""
         if name == "open_folder":
             mac.open_folder(load_settings()["outDir"])
+        elif name == "licences":
+            mac.open_folder(tools.APP / "Resources/licenses")
         else:
             # Called on the main thread, and evaluate_js waits for an answer from it.
             threading.Thread(target=self.window.evaluate_js, args=(f"command({json.dumps(name)})",), daemon=True).start()
@@ -366,8 +373,14 @@ def stop_when_told():
 
 
 def main():
-    # Apps opened from Finder don't get the Terminal's PATH, so add Homebrew's folders.
-    os.environ["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+    if tools.APP:
+        # The standalone app uses its own helpers and what macOS provides, whatever else is installed.
+        os.environ["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        os.environ["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"  # its Python has no certificates of its own
+        tools.UPDATED = SETTINGS_FILE.parent / "Downloaders"
+    else:
+        # Apps opened from Finder don't get the Terminal's PATH, so add Homebrew's folders.
+        os.environ["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
     logging.getLogger("pywebview").setLevel(logging.CRITICAL)  # errors meant for the page would also be logged
     stop_when_told()
     try:

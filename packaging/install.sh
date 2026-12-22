@@ -23,5 +23,8 @@ sed -e "s|^  url \".*\"|  url \"file://$archive\"|" -e "s|^  sha256 \".*\"|  sha
   Formula/origo.rb > "$tap/Formula/origo.rb"
 
 if brew list origo >/dev/null 2>&1; then brew reinstall local/origo/origo; else brew install local/origo/origo; fi
-ln -sfn "$(brew --prefix)/opt/origo/Origo.app" /Applications/Origo.app
+# Never touch a standalone copy: a link would land inside it and break its signature.
+if [ -L /Applications/Origo.app ] || [ ! -e /Applications/Origo.app ]; then
+  ln -sfn "$(brew --prefix)/opt/origo/Origo.app" /Applications/Origo.app
+fi
 rm -f "$(brew --cache)"/origo--* "$(brew --cache)"/downloads/*--origo-"$version".tar.gz

@@ -5,7 +5,16 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Download Origo as an app and drag it to Applications. It includes everything it needs, so Homebrew is optional.
+  Homebrew can also install this app, as `origo-app`. Existing Homebrew installs keep updating as before.
+- The downloaded app keeps itself, yt-dlp and gallery-dl up to date with the same three choices in Settings.
+- YouTube downloads in the downloaded app use the JavaScript engine that comes with macOS, without file or network access.
+
 ### Fixed
+
+- **Convert with Origo** in Finder keeps working when you switch between the Homebrew build and the downloaded app.
 
 - Audio and video downloads prefer lossless streams and compare audio quality before matching the output codec.
   Origo can replace a video's embedded track with a higher-quality stream.

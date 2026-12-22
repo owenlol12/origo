@@ -132,7 +132,7 @@ class Origo < Formula
     <<~TEXT
       Open Origo with:
         origo
-      To keep it in your Applications folder too:
+      To keep it in your Applications folder too, unless the standalone Origo is already there:
         ln -sfn #{opt_prefix}/Origo.app /Applications/Origo.app
       If you uninstall Origo, delete that link as well.
       Origo keeps itself and its downloaders up to date. You can turn that off in its settings.
