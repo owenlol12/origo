@@ -191,7 +191,7 @@ def notarize(app, work):
     if sent.returncode:
         raise SystemExit("Xcode couldn't sign and send the app:\n" + sent.stderr[-2000:])
     print("Sent to Apple. Waiting for the result.", flush=True)
-    deadline = time.monotonic() + 3600
+    deadline = time.monotonic() + 24 * 3600  # minutes as a rule, but a new developer account can wait for hours
     while (ready := xcode("-exportNotarizedApp")).returncode:
         if time.monotonic() > deadline or not re.search(r"in.progress|not.*(ready|finished|complete)|processing|pending",
                                                          ready.stdout + ready.stderr, re.I):
