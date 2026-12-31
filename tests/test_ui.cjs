@@ -167,30 +167,126 @@ test('release notes are rendered as text and Finder errors restore the old switc
   assert.equal(node('#msg').textContent, 'An edited action exists');
 });
 
-test('advice covers the first chosen audio file, and an old answer never replaces a new one', async () => {
-  const { node, api, run } = form(), waiting = [];
-  api.advice = (data) => new Promise((resolve) => waiting.push({ data, resolve }));
-  run(`formats = [{ id: 'wav', kind: 'audio', detail: '', choices: [{ id: 'depth', default: '24',
-    options: [['16', '16-bit'], ['24', '24-bit']], hints: { 16: 'Small', 24: 'Quiet' } }] }]`);
+// Stands in for the <dialog>. Each time it opens, note what it shows, then close it with the next answer.
+function dialog(node) {
+  const box = node('#quality'), seen = [], answers = [];
+  box.showModal = () => {
+    seen.push({
+      text: node('#qualityText').textContent, go: node('#qualityGo').textContent,
+      instead: node('#qualityInstead').hidden ? '' : node('#qualityInstead').textContent,
+      cancel: !node('#qualityCancel').hidden,
+    });
+    const [answer, mute] = answers.shift() ?? ['go'];
+    setImmediate(() => {
+      box.returnValue = answer;
+      node('#qualityMute').checked = !!mute;
+      box.onclose();
+    });
+  };
+  return { seen, answers };
+}
+
+const saved = { outDir: '/out', updateMode: 'auto', appearance: 'system', browser: '' };
+
+function audioForm(mode) {
+  const page = form(), { node, run, api } = page;
   node('input[name=kind]:checked').value = 'audio';
   node('input[name=format]:checked').value = 'wav';
-  run('showKind()');
-  assert.match(node('#choices').innerHTML, /Quiet/);
-  const first = waiting.length - 1, hint = {};
-  node('#choices').onchange({ target: { name: 'depth', value: '16', closest: () => ({ querySelector: () => null, nextElementSibling: hint }) } });
-  assert.equal(hint.textContent, 'Small');
-  assert.equal(waiting.at(-1).data.depth, '16');
-  assert.equal(waiting.at(-1).data.file, 'a');
-  waiting.at(-1).resolve('New');
+  run(`formats = [{ id: 'wav', kind: 'audio', name: 'WAV', codec: 'PCM', detail: '', choices: [] }];
+    memory.links = { kind: 'audio', audio: 'wav' }; memory.files = { kind: 'audio', audio: 'wav' };
+    settings = { explainQuality: true, outDir: '/out' };
+    files = []; setMode('${mode}')`);
+  node('#jobs').prepend = () => {};
+  api.save = async (change) => ({ ...saved, explainQuality: true, ...change });
+  run('settings.askEachTime = true');
+  api.pick_folder = async () => '/out';
+  return { ...page, ...dialog(node) };
+}
+
+test('your own files are asked about first: convert, take the advice or cancel, and mute', async () => {
+  const { node, api, run, submit, seen, answers } = audioForm('files');
+  const asked = [], converted = [];
+  const note = { title: 'T', text: 'Some detail is gone.', instead: { format: 'm4a', opts: { surround: false }, name: 'M4A (AAC)' } };
+  api.advice = async (data) => { asked.push([...data.files]); return note; };
+  api.convert = async (data) => converted.push(JSON.parse(JSON.stringify(data)));
+  const choose = async (...answer) => {
+    answers.push(answer);
+    run("files = []; addFiles([{ path: 'x', name: 'x', kind: 'media' }, { path: 'y', name: 'y', kind: 'media' }])");
+    await node('#f').onsubmit({ preventDefault() {} });
+  };
+  await choose('go');
+  assert.deepEqual(asked, [['x', 'y']]);
+  assert.deepEqual(seen[0], { text: note.text, go: 'Convert to WAV', instead: 'Convert to M4A (AAC)', cancel: true });
+  assert.deepEqual([converted[0].format, converted[0].files, converted[0].outDir], ['wav', ['x', 'y'], '/out']);
+  assert.equal(run('files.length'), 0);
+  await choose('instead');
+  assert.deepEqual([converted[1].format, converted[1].surround, converted[1].files, converted[1].outDir],
+    ['m4a', false, ['x', 'y'], '/out']);
+  await choose(''); // Cancel or Escape: nothing is converted and the files stay chosen
+  assert.equal(converted.length, 2);
+  assert.equal(run('files.length'), 2);
+  assert.equal(run('settings.explainQuality'), true);
+  await choose('go', true);
   await new Promise(setImmediate);
-  waiting[first].resolve('Old');
-  await new Promise(setImmediate);
-  assert.match(node('#advice').textContent, /New$/);
+  assert.equal(run('settings.explainQuality'), false);
+  await choose('go');
+  assert.deepEqual([seen.length, asked.length, converted.length], [4, 4, 4]);
 });
 
-test('a saved file shows its quality note as text', () => {
+test('advice without a better choice offers no other button', async () => {
+  const { node, api, run, seen } = audioForm('files');
+  api.advice = async () => ({ title: 'T', text: 'Words', instead: null });
+  run("addFiles([{ path: 'x', name: 'x', kind: 'media' }])");
+  await node('#f').onsubmit({ preventDefault() {} });
+  assert.equal(seen[0].instead, '');
+});
+
+test('a link is explained once for each Download, without holding it up', async () => {
+  const { node, api, run, seen, answers } = audioForm('links');
+  const again = [], rows = [];
+  const job = (id, extra) => [id, { status: 'converting', progress: 0, files: [], title: id, label: ['WAV', 'PCM'], url: '',
+    offers: [], cover: 0, ...extra }];
+  const advice = { title: 'T', text: 'Already compressed.', instead: { name: 'M4A (AAC)' } };
+  api.jobs = async () => rows;
+  api.instead = async (id) => again.push(id);
+  const download = async (ids) => {
+    api.download = async () => ids;
+    node('#links').value = 'https://example.com/a';
+    await node('#f').onsubmit({ preventDefault() {} });
+  };
+  const hear = async () => {
+    await run('poll()');
+    await run('popups');
+  };
+  await download(['a', 'b']);
+  assert.equal(seen.length, 0); // the download is queued before anything is known about it
+  rows.push(job('a', {}), job('b', {}), job('old', { advice }));
+  await hear();
+  assert.equal(seen.length, 0); // nothing read yet, and nothing for a job from before
+  answers.push(['instead']);
+  rows.splice(0, 2, job('a', { advice }), job('b', { advice }));
+  await hear();
+  await hear();
+  assert.deepEqual(seen, [{ text: advice.text, go: 'Keep WAV', instead: 'Also save as M4A (AAC)', cancel: false }]);
+  assert.deepEqual(again, ['a']);
+  await download(['c']);
+  rows.push(job('c', { advice }));
+  await hear();
+  assert.equal(seen.length, 2);
+  assert.deepEqual(again, ['a']);
+  run('settings.explainQuality = false');
+  await download(['d']);
+  rows.push(job('d', { advice }));
+  await hear();
+  assert.equal(seen.length, 2);
+});
+
+test('a file with damaged sound is marked in its row, as text', () => {
   const { run } = form();
-  const html = run(`row('job1', { status:'done', files:[{ name:'a.wav', specs:'PCM', source:'AAC', quality:'<b>No gain' }],
-    title:'A', label:['WAV'], offers:[], url:'' })`);
-  assert.match(html, /&lt;b&gt;No gain/);
+  const html = (names) => run(`row('job1', { status:'done', title:'A', label:['WAV'], offers:[], url:'',
+    files: ${JSON.stringify(names)}.map((name) => ({ name, specs:'PCM', source:'AAC', warning:'<b>Damaged' })) })`);
+  assert.match(html(['a.wav']), /bad wrap">&lt;b&gt;Damaged/);
+  assert.match(html(['a.wav', 'b.wav']), /bad wrap">b\.wav: &lt;b&gt;Damaged/);
+  assert.doesNotMatch(run(`row('job1', { status:'done', title:'A', label:['WAV'], offers:[], url:'',
+    files:[{ name:'a.wav', specs:'PCM', source:'AAC' }] })`), /bad wrap/);
 });

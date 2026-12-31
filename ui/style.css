@@ -44,8 +44,6 @@ small, .hint { display: block; font-size: 12px; line-height: 16px; color: var(--
 fieldset { border: 0; padding: 0; min-width: 0; }
 legend { padding: 0 12px 4px; color: var(--soft); font-size: 12px; line-height: 16px; }
 .hint { margin-top: 8px; padding: 0 12px; }
-.hint:empty { display: none; }
-#advice { color: var(--ink); }
 textarea { width: 100%; height: 80px; display: block; resize: none; border: 0; border-radius: 8px; padding: 8px 12px; background: var(--well); overflow-wrap: anywhere; outline-offset: 0; }
 textarea::placeholder, [type=search]::placeholder { color: var(--soft); opacity: 1; }
 .choose { width: 100%; height: 80px; border-radius: 8px; background: var(--well); display: grid; place-content: center; text-align: center; }
@@ -106,6 +104,18 @@ kbd { position: absolute; right: 8px; top: 8px; height: 20px; padding: 0 8px; bo
 .toast :focus-visible { outline-color: var(--on-solid); }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 .job.new { animation: rise .3s cubic-bezier(.16, 1, .3, 1); }
+
+/* A solid card, because what it says has to be readable over any desktop. */
+dialog { margin: auto; width: min(420px, calc(100% - 32px)); border: 0; border-radius: 16px; padding: 16px; background: var(--solid); color: var(--on-solid); box-shadow: 0 16px 48px rgb(0 0 0 / .3); }
+dialog::backdrop { background: rgb(0 0 0 / .24); }
+dialog h2 { font-size: 15px; line-height: 20px; font-weight: 600; }
+dialog p { margin-top: 8px; text-wrap: pretty; overflow-wrap: anywhere; }
+dialog label { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; line-height: 16px; }
+dialog label input { accent-color: var(--on-solid); margin: 0; }
+dialog form > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+dialog .pill, dialog .pill:hover { background: color-mix(in srgb, var(--on-solid) 16%, transparent); }
+dialog .pill.main { background: var(--on-solid); color: var(--solid); }
+dialog :focus-visible { outline-color: var(--on-solid); }
 
 /* ---------- saved files and settings ---------- */
 main, main > section { min-width: 0; min-height: 0; height: 100%; }

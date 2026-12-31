@@ -43,21 +43,12 @@ function showFormat(jump) {
   $('#surround').checked = !!was.surround;
   settle($('#formats'), jump === true);
   document.querySelectorAll('#choices .pick').forEach((g) => settle(g, true));
-  advise();
-}
-// For your own files, say before converting if this format can't keep or add quality.
-let asked = 0;
-async function advise() {
-  const f = current(), file = memory.mode === 'files' && f.kind === 'audio' ? files[0] : null, ask = ++asked;
-  const text = file ? await api().advice({ ...mine()[f.id], format: f.id, file: file.path }).catch(() => '') : '';
-  if (ask !== asked) return; // another choice was made meanwhile
-  $('#advice').textContent = text && files.length > 1 ? `${file.name}: ${text}` : text;
 }
 function showKind(jump) {
   const kind = picked('kind'), list = formats.filter((f) => f.kind === kind && !(memory.mode === 'files' ? f.linksOnly : f.filesOnly));
   mine().kind = kind;
   $('#everythingName').textContent = kind === 'image' ? 'Save the whole gallery' : 'Save the whole playlist or channel';
-  $('#everythingHelp').textContent = kind === 'image' ? 'Off stops at 50 images per link.' : 'Off saves one video per link.';
+  $('#everythingHelp').textContent = kind === 'image' ? 'Off stops at 50 images per link.' : `Off saves one ${kind === 'audio' ? 'track' : 'video'} per link.`;
   const chosen = mine().selected?.[kind] ?? mine()[kind];
   const on = list.find((f) => f.id === chosen) || list[0];
   $('#formats').innerHTML = '<i class="bead"></i>' + list.map((f) => `<label>
@@ -88,7 +79,7 @@ $('#choices').onchange = (e) => {
   mine()[current().id][name] = ['depth', 'group'].includes(name) ? value : Number(value);
   const pick = e.target.closest('.pick'), hint = pick.nextElementSibling;
   if (hint) hint.textContent = current().choices.find((c) => c.id === name).hints[value];
-  remember(); settle(pick); advise();
+  remember(); settle(pick);
 };
 $('#surround').onchange = (e) => { mine()[current().id].surround = e.target.checked; remember(); };
 $('#everything').onchange = (e) => { memory.links.everything = e.target.checked; remember(); };
@@ -97,7 +88,7 @@ addEventListener('resize', () => settleAll(true));
 
 // ---------- settings ----------
 let settings = {}, home = '';
-const switches = ['askEachTime', 'notify'];
+const switches = ['askEachTime', 'notify', 'explainQuality', 'findLyrics'];
 const updateHelp = {
   auto: 'Checks daily while open. Installs after jobs finish.',
   suggest: 'Checks daily while open. You choose when to install.',
@@ -154,6 +145,36 @@ addEventListener('keydown', (e) => {
   if (e.key === '/' && !e.target.matches('textarea, input') && !$('#search').hidden) { e.preventDefault(); $('#search').focus(); }
 });
 
+// ---------- audio quality ----------
+// Says what a choice can't do for the sound. Your own files are asked about before converting. A link is only known
+// once it has been read, so its note arrives while it's being saved and never holds it up.
+let awaited = [], popups = Promise.resolve(); // the job ids of each Download still to hear about
+const shortName = (f) => (f.name === 'M4A' ? `M4A (${f.codec})` : f.name);
+async function explain(note, go, instead, cancel) {
+  const box = $('#quality');
+  $('#qualityTitle').textContent = note.title; $('#qualityText').textContent = note.text;
+  $('#qualityGo').textContent = go;
+  $('#qualityInstead').textContent = instead; $('#qualityInstead').hidden = !instead;
+  $('#qualityCancel').hidden = !cancel;
+  $('#qualityMute').checked = false;
+  box.returnValue = '';
+  box.showModal();
+  await new Promise((resolve) => { box.onclose = resolve; });
+  if ($('#qualityMute').checked) save({ explainQuality: false });
+  return box.returnValue;
+}
+function hear(id, j) {
+  const ids = awaited.find((set) => set.has(id));
+  if (!j.advice || !ids) return;
+  awaited = awaited.filter((set) => set !== ids); // once for each Download, however many links it had
+  popups = popups.then(async () => {
+    if (!settings.explainQuality) return;
+    const { instead } = j.advice;
+    const answer = await explain(j.advice, `Keep ${shortName({ name: j.label[0], codec: j.label[1] })}`, instead ? `Also save as ${instead.name}` : '', false);
+    if (answer === 'instead') { await api().instead(id); await poll(); }
+  }).catch(fail);
+}
+
 // ---------- updates ----------
 let updateTimer, updates = { available: [] }, dismissed;
 const noticeKey = (u) => u.restart || u.checked;
@@ -207,7 +228,7 @@ let files = []; // { path, name }
 function showFiles() {
   $('#list').innerHTML = files.map((f, i) => `<li><span title="${esc(f.path)}">${esc(f.name)}</span>
     <button type="button" class="pill" data-drop="${i}" aria-label="Remove ${esc(f.name)}">Remove</button></li>`).join('');
-  count(); advise();
+  count();
 }
 function addFiles(more) { // app.py calls this too, when files are dropped on the window or the Dock icon
   if (more.length && memory.mode !== 'files') setMode('files');
@@ -263,10 +284,18 @@ $('#f').onsubmit = async (e) => {
     if (outDir !== null) { // null means the picker was cancelled: do nothing
       const f = current(), what = { ...mine()[f.id], format: f.id, outDir };
       if (memory.mode === 'files') {
-        await api().convert({ ...what, files: files.map((x) => x.path), trash: $('#trash').checked });
-        files = []; showFiles();
+        const paths = files.map((x) => x.path);
+        const note = settings.explainQuality && await api().advice({ ...what, files: paths });
+        const { instead } = note || {};
+        const answer = note ? await explain(note, `Convert to ${shortName(f)}`, instead ? `Convert to ${instead.name}` : '', true) : 'go';
+        if (answer) {
+          const chosen = answer === 'instead' ? { ...instead.opts, format: instead.format, outDir } : what;
+          await api().convert({ ...chosen, files: paths, trash: $('#trash').checked });
+          files = []; showFiles();
+        }
       } else {
-        await api().download({ ...what, links: links.value, everything: $('#everything').checked });
+        const ids = await api().download({ ...what, links: links.value, everything: $('#everything').checked });
+        if (f.kind === 'audio') awaited.push(new Set(ids));
         links.value = '';
       }
       await poll();
@@ -313,7 +342,7 @@ function row(id, j) {
     ${line(second)}${third}
   </div>
   <div class="actions">${action}</div>
-  ${first?.quality ? `<div class="more meta wrap">${esc(first.quality)}</div>` : ''}
+  ${j.files.filter((f) => f.warning).map((f) => `<div class="more meta bad wrap">${esc(one ? f.warning : `${f.name}: ${f.warning}`)}</div>`).join('')}
   ${j.note ? `<div class="more meta wrap">${esc(j.note)}</div>` : ''}
   ${(over && j.offers || []).map((o) => `<div class="more"><span class="meta wrap">${esc(o.text)}</span>
     <button type="button" class="pill" data-accept="${id}" data-offer="${o.id}">${esc(o.button)}</button></div>`).join('')}
@@ -379,6 +408,7 @@ async function poll() {
     }
     for (const [id, j] of all) {
       if (!j) continue;
+      hear(id, j);
       let was = shown.get(id);
       if (!was) {
         was = { el: document.createElement('li'), status: j.status };

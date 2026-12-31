@@ -69,6 +69,7 @@ formula. A part added to the app also needs its licence. The build stops if it c
 | `origo/fetch.py` | Downloading |
 | `origo/plugins/yt_dlp_plugins/` | Audio selection shared by the yt-dlp plugin and the downloaded file probe |
 | `origo/media.py` | Video, audio and images |
+| `origo/lyrics.py` | Finding the words to put inside a downloaded song |
 | `origo/docs.py` | Documents and PDFs |
 | `origo/archive.py` | Zips |
 | `origo/update.py` | The update choices and schedule, and updates through Homebrew |

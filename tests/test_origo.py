@@ -20,17 +20,22 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import Quartz
 from Foundation import NSURL
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
-from origo import archive, docs, fetch, jobs, media, tools, update  # noqa: E402
+from origo import archive, docs, fetch, jobs, lyrics, media, tools, update  # noqa: E402
 from origo.formats import FORMATS, clean, selection  # noqa: E402
 
 if built := os.environ.get("ORIGO_TEST_APP"):  # try a finished standalone app's helpers instead of the ones on PATH
     tools.APP = Path(built).resolve() / "Contents"
+
+lyrics.DATABASE = "http://127.0.0.1:9/"  # nothing listens there, so no test can reach the real database
+# Made up for these tests. Three verses of short lines.
+VERSES = "\n\n".join("\n".join(f"{word} lantern number {n}" for n in range(5)) for word in ("Paper", "Copper", "Marble"))
 
 
 def ff(*args):
@@ -68,6 +73,29 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(size - start))
         self.end_headers()
         return f
+
+
+def scramble(path, length=600):
+    """Overwrite a stretch in the middle of a file, as a bad copy or a bad download would."""
+    data = bytearray(path.read_bytes())
+    at = len(data) // 2
+    data[at:at + length] = bytes(i * 37 % 251 for i in range(length))
+    path.write_bytes(data)
+
+
+@contextlib.contextmanager
+def sound_checks():
+    """Collect the exit code and complaints from each decode that looks for damage."""
+    run, seen = tools.run, []
+
+    def spy(cmd, *args):
+        code, log = run(cmd, *args)
+        if any("astats" in str(x) for x in cmd):
+            seen.append((code, [x for x in log if re.search(r"\[(warning|error|fatal)\]", x)]))
+        return code, log
+
+    with unittest.mock.patch.object(tools, "run", spy):
+        yield seen
 
 
 def tearDownModule():
@@ -206,7 +234,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(src.read_bytes(), before)
 
     def test_wrong_kind_of_file_explains_itself(self):
-        self.assertIn("Pick Image", self.grab("photo.jpg", "wav", local=True)["error"])
+        self.assertIn("Choose Image", self.grab("photo.jpg", "wav", local=True)["error"])
         self.assertIn("isn't an image", self.grab("clip.mp4", "png", local=True)["error"])
         (self.web / "broken.mp4").write_text("not a video")
         self.assertIn("can't read", self.grab("broken.mp4", "wav", local=True)["error"])
@@ -408,7 +436,7 @@ class Offline(unittest.TestCase):
         title, artist = "\u1112\u1161\u11ab\u1100\u1173\u11af", "Test \U0001f1f0\U0001f1f7"
         src, cover, out = self.web / "plain.flac", self.web / "photo.jpg", self.out / "out.wav"
         ff("-f", "lavfi", "-i", "sine=d=1", src)
-        tags, _ = jobs._metadata({"title": title, "uploader": artist, "upload_date": "20200102"}, "https://example.com/a")
+        tags, _ = jobs._metadata({"title": title, "uploader": artist, "upload_date": "20200102"}, "https://example.com/a", "wav")
         self.assertEqual(tags["title"], "\ud55c\uae00")
         tools.begin()
         media.convert("wav", src, out, media.probe(src), clean("wav", {}), tags, cover=cover)
@@ -450,23 +478,271 @@ class Offline(unittest.TestCase):
         aac = {"codec_name": "aac", "channels": 2, "sample_rate": "44100"}
         pcm = {"codec_name": "pcm_s24le", "bits_per_sample": 24, "channels": 2, "sample_rate": "96000"}
         said = lambda fmt, a, **o: media.quality(fmt, clean(fmt, o), a)  # noqa: E731
-        self.assertIn("M4A (AAC) sounds the same", said("wav", aac))
-        self.assertIn("loses a little more", said("mp3", aac))
-        self.assertIn("FLAC keeps everything", said("mp3", pcm))
-        self.assertIn("24-bit", said("wav", pcm, depth="16"))
-        self.assertIn("96 kHz", said("flac", pcm, rate=48000))
-        self.assertIn("above 0 dB", said("aiff", {**pcm, "codec_name": "pcm_f32le"}))
+        for note, title, words, instead in (
+                (said("wav", aac), "WAV can't add quality", "M4A (AAC) keeps the source", ("m4a", {})),
+                (said("wav", {**aac, "codec_name": "opus"}), "WAV can't add quality", "Opus keeps the source", None),
+                (said("mp3", aac), "This loses a little detail", "a second time", ("m4a", {})),
+                (said("mp3", pcm), "MP3 leaves some detail out", "FLAC keeps all of it", ("flac", {})),
+                (said("wav", pcm, depth="16"), "16-bit keeps less detail", "24-bit", ("wav", {"depth": "24"})),
+                (said("flac", pcm, rate=48000), "A lower sample rate keeps less", "96 kHz", ("flac", {"rate": 0})),
+                (said("aiff", {**pcm, "codec_name": "pcm_f32le"}), "Peaks could be cut off", "above 0 dB",
+                 ("wav", {"depth": "32f"}))):
+            with self.subTest(title, words=words):
+                self.assertEqual(note["title"], title)
+                self.assertIn(words, note["text"])
+                if not instead:
+                    self.assertIsNone(note["instead"])
+                    continue
+                self.assertEqual(note["instead"]["format"], instead[0])
+                self.assertLessEqual(instead[1].items(), note["instead"]["opts"].items())
         for fine in (said("m4a", aac), said("wav", pcm), said("flac", pcm), said("mp4-h264", aac), said("wav", None)):
-            self.assertEqual(fine, "")
+            self.assertIsNone(fine)
 
     def test_quality_advice_never_keeps_an_original_from_the_trash(self):
         src = self.web / "lossy.mp3"
         ff("-f", "lavfi", "-i", "sine=d=1", src)
-        job, _ = self.make(src, "wav")
-        self.assertIn("already compressed", job["files"][0]["quality"])
-        self.assertEqual(job["note"], "")
-        self.assertIn("already compressed", app.advice({"file": str(src), "format": "wav"}))
-        self.assertEqual(app.advice({"file": str(self.web / "page.html"), "format": "wav"}), "")
+        with unittest.mock.patch.object(jobs, "move_to_trash", return_value=True) as gone:
+            job, _ = self.make(src, "wav", trash=True)
+        gone.assert_called_once_with(src)
+        self.assertEqual((job["note"], job["offers"], job["files"][0].get("warning")), ("", [], None))
+        one = app.advice({"files": [str(src)], "format": "wav"})
+        self.assertTrue(one["text"].startswith("The source is MP3"), one)
+        several = app.advice({"files": [str(self.web / "page.html"), str(src)], "format": "wav"})
+        self.assertTrue(several["text"].startswith("lossy.mp3: The source is MP3"), several)
+        for quiet in ({"files": [str(self.web / "page.html")], "format": "wav"}, {"files": [str(src)], "format": "mp4-h265"},
+                      {"files": [], "format": "wav"}):
+            self.assertIsNone(app.advice(quiet))
+
+    def test_loud_lossy_sound_offers_32_bit_float(self):
+        src = self.web / "loud.mp3"
+        ff("-f", "lavfi", "-i", "aevalsrc='1.5*sin(2*PI*440*t)':s=48000:d=2", "-af", "aformat=sample_fmts=fltp",
+           "-c:a", "libmp3lame", "-b:a", "320k", src)
+        tools.begin()
+        self.assertGreater(media.check_sound(src, media.probe(src)["audio"])[1], media.CLIPPED)
+        for fmt, opts in (("wav", {"depth": "24"}), ("wav", {"depth": "16"}), ("flac", {}), ("alac", {}), ("aiff", {})):
+            with self.subTest(fmt, **opts):
+                job = self.grab(src.name, fmt, **opts)
+                self.assertEqual([o["id"] for o in job["offers"]], ["float"])
+                self.assertNotIn("warning", job["files"][0])
+        for fmt, opts in (("wav", {"depth": "32f"}), ("m4a", {}), ("mp3", {}), ("opus", {})):
+            with self.subTest(fmt, **opts):
+                self.assertEqual(self.grab(src.name, fmt, **opts)["offers"], [])
+        job = self.grab(src.name, "flac")
+        first = next(i for i, j in jobs.public_jobs().items() if j == job)
+        again = jobs.accept(first, "float")
+        self.wait_until(lambda: jobs.public_jobs()[again]["status"] in jobs.ENDED and again not in jobs.THREADS)
+        self.assertEqual(media.probe(jobs.file_path(again, 0))["audio"]["codec_name"], "pcm_f32le")
+        self.assertEqual(jobs.public_jobs()[again]["offers"], [])
+        with unittest.mock.patch.object(jobs, "move_to_trash") as gone:
+            self.make(src, "wav", trash=True)  # the peaks are only in the original
+        gone.assert_not_called()
+
+    def test_damaged_sound_is_pointed_out_and_keeps_the_original(self):
+        noise = ["-f", "lavfi", "-i", "anoisesrc=r=48000:a=0.2:d=10:seed=7", "-ac", "2"]
+        # A stream copy never decodes, so only the separate check can notice.
+        for name, codec, fmt in (("torn.mp3", "libmp3lame", "mp3"), ("torn.m4a", "aac", "m4a"),
+                                 ("torn.opus", "libopus", "opus")):
+            with self.subTest(name), sound_checks() as seen:
+                ff(*noise, "-c:a", codec, self.web / name)
+                scramble(self.web / name)
+                job = self.grab(name, fmt)
+                self.assertEqual(job["status"], "done", job["error"])
+                self.assertEqual(len(seen), 1)
+                self.assertIn("damaged", job["files"][0].get("warning", ""), seen)
+        src = self.web / "torn.ogg"  # not the target's own extension, or there'd be nothing to convert
+        ff(*noise, "-c:a", "libopus", src)
+        scramble(src)
+        with unittest.mock.patch.object(jobs, "move_to_trash") as gone:
+            job, _ = self.make(src, "opus", trash=True)
+        gone.assert_not_called()
+        self.assertEqual(job["note"], "The original was kept.", job)
+
+    def test_healthy_sound_raises_no_warning(self):
+        noise = ["-f", "lavfi", "-i", "anoisesrc=r=44100:a=0.2:d=9:seed=3", "-ac", "2"]
+        for kind in ("mpegts", "fmp4"):  # joined from pieces, as most streaming sites send it
+            folder = self.web / f"hls-{kind}"
+            folder.mkdir()
+            ff(*noise, "-c:a", "aac", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+               "-hls_segment_type", kind, folder / "index.m3u8")
+        ff(*noise, "-i", self.web / "photo.jpg", "-map", "0", "-map", "1", "-c:a", "libmp3lame", "-c:v", "copy",
+           "-disposition:v", "attached_pic", "-id3v2_version", "3", "-write_id3v1", "1", "-metadata", "title=Tune",
+           self.web / "tagged-both.mp3")
+        data = (self.web / "tagged-both.mp3").read_bytes()
+        self.assertEqual((data[:3], data[-128:-125]), (b"ID3", b"TAG"))
+        ff(*noise, "-c:a", "aac", self.web / "fine.m4a")
+        ff(*noise, "-c:a", "libopus", self.web / "fine.opus")
+        ff(*noise, "-c:a", "vorbis", "-strict", "-2", self.web / "fine.ogg")
+        for name in ("hls-mpegts/index.m3u8", "hls-fmp4/index.m3u8", "tagged-both.mp3", "fine.m4a", "fine.opus", "fine.ogg"):
+            for fmt in ("m4a", "mp3", "wav"):
+                with self.subTest(name, fmt=fmt), sound_checks() as seen:
+                    job = self.grab(name, fmt)
+                    self.assertEqual(job["status"], "done", job["error"])
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual((job["files"][0].get("warning"), job["offers"]), (None, []), seen)
+
+    def test_saving_again_with_the_advised_choice(self):
+        for name, codec in (("again.m4a", "aac"), ("again.flac", "flac"), ("again.opus", "libopus")):
+            ff("-f", "lavfi", "-i", "sine=r=48000:d=1", "-ac", "2", "-c:a", codec, self.web / name)
+        for name, fmt, wanted in (("again.m4a", "wav", "aac"), ("again.flac", "mp3", "flac"), ("again.flac", "m4a", "flac")):
+            with self.subTest(name, fmt=fmt):
+                self.out = Path(tempfile.mkdtemp(dir=self.dir.name))
+                job = self.grab(name, fmt)
+                first = next(i for i, j in jobs.public_jobs().items() if j == job)
+                again = jobs.instead(first)
+                self.wait_until(lambda i=again: jobs.public_jobs()[i]["status"] in jobs.ENDED and i not in jobs.THREADS)
+                second = jobs.public_jobs()[again]
+                self.assertEqual(second["status"], "done", second["error"])
+                self.assertEqual(media.probe(jobs.file_path(again, 0))["audio"]["codec_name"], wanted)
+                self.assertTrue(jobs.file_path(first, 0).is_file())  # what was saved stays
+        for name, fmt in (("again.m4a", "m4a"), ("again.opus", "wav")):  # nothing to say, or nothing better
+            self.out = Path(tempfile.mkdtemp(dir=self.dir.name))
+            job = self.grab(name, fmt)
+            self.assertIsNone(jobs.instead(next(i for i, j in jobs.public_jobs().items() if j == job)))
+
+    def test_opus_keeps_a_very_large_cover(self):
+        src, cover = self.out / "big.flac", self.out / "big.jpg"
+        # A grid of coloured noise: large as it is, and much smaller once scaled down.
+        ff("-f", "lavfi", "-i", "nullsrc=s=2400x2400,geq=random(1)*255:128:128", "-frames:v", "1", "-q:v", "1", cover)
+        ff("-f", "lavfi", "-i", "sine=d=1", "-i", cover, "-map", "0", "-map", "1", "-c:a", "flac", "-c:v", "copy",
+           "-disposition:v", "attached_pic", src)
+        self.assertGreater(cover.stat().st_size, 600_000)  # a file's own cover is taken as it is
+        job, (out,) = self.make(src, "opus")
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertTrue(media.probe(out)["cover"])
+
+    def test_new_switches_start_on(self):
+        with unittest.mock.patch.object(app, "SETTINGS_FILE", self.out / "none.json"):
+            settings = app.load_settings()
+        self.assertEqual((settings["explainQuality"], settings["findLyrics"]), (True, True))
+
+    def get(self, source, fmt, everything=False, **opts):
+        """Download a link with lyrics on or off, and return (job, its files)."""
+        jid = jobs.submit(source, fmt, str(self.out), {**clean(fmt, {}), "lyrics": True, **opts}, everything)
+        self.wait_until(lambda: jobs.public_jobs()[jid]["status"] in jobs.ENDED and jid not in jobs.THREADS)
+        job = jobs.public_jobs()[jid]
+        self.assertEqual(job["status"], "done", job["error"])
+        return job, [jobs.file_path(jid, i) for i in range(len(job["files"]))]
+
+    def words(self, path):
+        """The lyrics inside a file, under whatever name its kind of tags uses."""
+        info = media.probe(path)
+        tags = {**info["audio"].get("tags", {}), **info["format"].get("tags", {})}
+        return next((v.replace("\r", "") for k, v in tags.items() if k.lower().startswith("lyrics")), None)
+
+    def test_downloads_carry_lyrics_in_the_file(self):
+        ff("-f", "lavfi", "-i", "sine=d=1", self.web / "sung.flac")
+        link = self.base + "sung.flac"
+        with unittest.mock.patch.object(lyrics, "from_database", return_value=VERSES) as find:
+            for fmt, marker in (("m4a", b"\xa9lyr"), ("alac", b"\xa9lyr"), ("mp3", b"USLT"), ("aiff", b"USLT"),
+                                ("wav", b"USLT"), ("flac", None), ("opus", None)):
+                with self.subTest(fmt):
+                    job, (out,) = self.get(link, fmt)
+                    self.assertTrue(job["files"][0]["specs"].endswith("lyrics from LRCLIB"), job["files"][0]["specs"])
+                    if marker:  # the frame Apple's apps read, not just any text field
+                        self.assertIn(marker, out.read_bytes())
+                    if fmt == "wav":
+                        self.assertIn(VERSES.encode("utf-16"), out.read_bytes())
+                    else:
+                        self.assertEqual(self.words(out), VERSES)
+            find.reset_mock()
+            job, (out,) = self.get(link, "m4a", lyrics=False)
+            self.assertNotIn("lyrics", job["files"][0]["specs"])
+            self.assertIsNone(self.words(out))
+            self.get(self.base + "clip.mp4", "mp4-h265")
+            find.assert_not_called()
+        with unittest.mock.patch.object(lyrics, "from_database", return_value=""):
+            job, (out,) = self.get(link, "m4a")
+            self.assertNotIn("lyrics", job["files"][0]["specs"])
+            self.assertIsNone(self.words(out))
+        urls = [self.base + n for n in ("sung.flac", "clip.mp4")]  # a playlist is converted in a batch
+        items = {fetch._item_key({}, url): url for url in urls}
+        with unittest.mock.patch.object(fetch, "list_items", return_value=items), \
+                unittest.mock.patch.object(lyrics, "from_database", return_value=VERSES):
+            job, files = self.get(self.base, "m4a", True)
+        self.assertEqual([self.words(f) for f in files], [VERSES, VERSES])
+        self.assertTrue(all(f["specs"].endswith("lyrics from LRCLIB") for f in job["files"]))
+
+    def test_converting_your_own_file_keeps_its_lyrics(self):
+        for name, codec, fmt in (("sung.m4a", "aac", "wav"), ("sung.flac", "flac", "wav"), ("sung.mp3", "libmp3lame", "wav"),
+                                 ("sung.opus", "libopus", "wav"), ("sung.opus", "libopus", "m4a"),
+                                 ("sung.m4a", "aac", "mp3"), ("sung.flac", "flac", "m4a"),
+                                 ("sung.mp3", "libmp3lame", "m4a")):
+            with self.subTest(name, to=fmt):
+                src = self.out / name
+                ff("-f", "lavfi", "-i", "sine=d=1", "-c:a", codec, "-metadata", f"lyrics={VERSES}", src)
+                job, files = self.make(src, fmt)
+                self.assertEqual(job["status"], "done", job["error"])
+                if fmt == "wav":
+                    self.assertIn(VERSES.encode("utf-16"), files[0].read_bytes().replace("\r".encode("utf-16-le"), b""))
+                else:
+                    self.assertEqual(self.words(files[0]), VERSES)
+
+    def test_a_numbered_title_becomes_the_track_of_an_audio_download(self):
+        ff("-f", "lavfi", "-i", "sine=d=1", self.web / "2. Lantern.flac")
+        ff("-i", self.web / "clip.mp4", "-c", "copy", self.web / "3. Film.mp4")
+        for fmt, name, track in (("m4a", "Lantern.m4a", "2"), ("mp3", "Lantern.mp3", "2"), ("flac", "Lantern.flac", "2")):
+            with self.subTest(fmt):
+                out = self.saved("2.%20Lantern.flac", fmt)
+                info = media.probe(out)
+                tags = {k.lower(): v for k, v in {**info["audio"].get("tags", {}), **info["format"]["tags"]}.items()}
+                self.assertEqual((out.name, tags["title"], tags["track"]), (name, "Lantern", track))
+        self.assertEqual(self.saved("3.%20Film.mp4", "mp4-h265").name, "3. Film.mp4")
+        for info, fmt, title, track in (({"title": "12. Name", "track_number": 4}, "wav", "Name", "4"),
+                                        ({"title": "1.5 Miles"}, "wav", "1.5 Miles", ""),
+                                        ({"title": "7. Film"}, "mp4-h264", "7. Film", "")):
+            tags, _ = jobs._metadata({**info, "upload_date": "20150123"}, "https://example.com/a", fmt)
+            self.assertEqual((tags["title"], str(tags["track"] or ""), tags["date"]), (title, track, "2015-01-23"))
+
+    def test_lyrics_come_from_the_database_first(self):
+        def asked(info, reply):
+            body = io.BytesIO(reply if isinstance(reply, bytes) else json.dumps(reply).encode())
+            with unittest.mock.patch.object(lyrics.urllib.request, "urlopen", return_value=body) as opened:
+                found = lyrics.from_database(info)
+            query = parse_qs(urlparse(opened.call_args.args[0].full_url).query) if opened.called else None
+            return found, {k: v[0] for k, v in query.items()} if query else None
+
+        info = {"title": "01. Some Band - Paper Lantern (Official Video)", "uploader": "A Channel", "duration": 61.6}
+        self.assertEqual(asked(info, {"plainLyrics": f" {VERSES}\n"}),
+                         (VERSES, {"track_name": "Paper Lantern", "artist_name": "Some Band", "duration": "62"}))
+        tagged = {**info, "track": "Lantern", "artist": "Someone"}
+        self.assertEqual(asked(tagged, {})[1], {"track_name": "Lantern", "artist_name": "Someone", "duration": "62"})
+        self.assertEqual(asked({"title": "Lantern", "uploader": "A Channel", "duration": 5}, {})[1]["artist_name"], "A Channel")
+        for missing in ({**info, "duration": None}, {"title": "Lantern", "duration": 5}, {"uploader": "A", "duration": 5}):
+            self.assertEqual(asked(missing, {}), ("", None))
+        for reply in ({"plainLyrics": None}, {}, [], b"<html>"):
+            self.assertEqual(asked(info, reply)[0], "")
+        with unittest.mock.patch.object(lyrics.urllib.request, "urlopen", side_effect=OSError("offline")):
+            self.assertEqual(lyrics.from_database(info), "")
+            self.assertEqual(lyrics.find({**info, "description": VERSES}), (VERSES, "the description"))
+            self.assertEqual(lyrics.find(info), ("", ""))
+        with unittest.mock.patch.object(lyrics, "from_database", return_value="Words"):
+            self.assertEqual(lyrics.find({"description": VERSES}), ("Words", "LRCLIB"))
+
+    def test_a_description_counts_only_when_it_reads_like_verses(self):
+        self.assertEqual(lyrics.from_description(VERSES), VERSES)
+        self.assertEqual(lyrics.from_description("\r\n" + VERSES.replace("\n", "\r\n") + "\r\n"), VERSES)
+        lines = lambda make: "\n".join(make(n) for n in range(1, 16))  # noqa: E731
+        for why, text in (("nothing", None), ("short", "\n".join(VERSES.split("\n")[:8])),
+                          ("a link", VERSES + "\n\nMore at https://example.com/shop"),
+                          ("a bare site", VERSES + "\nexample.com"), ("a handle", VERSES + "\nFollow @someone"),
+                          ("a hashtag", VERSES + "\n#newmusic"),
+                          ("a tracklist", lines(lambda n: f"{n}:00 Made Up Song")),
+                          ("a numbered list", lines(lambda n: f"{n}. Made Up Song")),
+                          ("credits", lines(lambda n: f"Mixed by: Person {n}")),
+                          ("paragraphs", lines(lambda n: "This made up sentence goes on about the recording. " * 3))):
+            with self.subTest(why):
+                self.assertEqual(lyrics.from_description(text), "")
+
+    def test_only_link_downloads_ask_for_lyrics(self):
+        settings = self.out / "settings.json"
+        with unittest.mock.patch.object(app, "SETTINGS_FILE", settings), \
+                unittest.mock.patch.object(jobs, "submit", return_value="1") as submit:
+            for on in (True, False):
+                settings.write_text(json.dumps({"findLyrics": on, "outDir": str(self.out)}))
+                app.start_downloads({"links": self.base + "clip.mp4", "format": "m4a"})
+                self.assertEqual(submit.call_args.args[3]["lyrics"], on)
+            app.start_conversions({"files": [str(self.web / "clip.mp4")], "format": "m4a"})
+            self.assertNotIn("lyrics", submit.call_args.args[3])
 
     def test_print_colours_match_macos(self):
         src, right = self.web / "print.jpg", self.web / "print.png"
@@ -488,7 +764,7 @@ class Offline(unittest.TestCase):
 
     def test_titles_cut_inside_an_emoji_still_save(self):
         self.assertEqual(jobs.safe_name("Fun \ud83d"), "Fun")
-        tags, _ = jobs._metadata({"title": "Fun \ud83d", "webpage_url": "https://example.com/"}, "https://example.com/")
+        tags, _ = jobs._metadata({"title": "Fun \ud83d", "webpage_url": "https://example.com/"}, "https://example.com/", "mp4-h264")
         self.assertEqual(tags["title"], "Fun ")
 
     def test_pausing_a_program_that_just_ended_is_fine(self):

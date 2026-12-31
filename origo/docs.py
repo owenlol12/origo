@@ -103,7 +103,7 @@ def open_pdf(path):
 def _pdf_text(path):
     text = str(open_pdf(path).string() or "")
     if not text.strip():
-        raise MediaError("That PDF has no text in it, only pictures. Pick an image format instead.")
+        raise MediaError("That PDF has no text in it, only pictures. Choose an image format instead.")
     return text
 
 

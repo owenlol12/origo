@@ -67,7 +67,7 @@ def configure(enable, app):
             exists = False
     if enable and not exists:
         if not (app / "Contents/MacOS/Origo").is_file():
-            raise ValueError("Install Origo before turning on its Finder action.")
+            raise ValueError("Install Origo before turning on its Finder Quick Action.")
         ACTION.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ACTION.parent) as temp:
             staged = Path(temp) / ACTION.name

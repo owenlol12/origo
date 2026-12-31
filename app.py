@@ -28,7 +28,7 @@ UI = Path(__file__).resolve().parent / "ui"
 SETTINGS_FILE = Path(os.environ.get(
     "ORIGO_SETTINGS", Path.home() / "Library" / "Application Support" / "Origo" / "settings.json"))
 DEFAULT_OUT = Path.home() / "Downloads"
-SWITCHES = ("askEachTime", "notify")
+SWITCHES = ("askEachTime", "notify", "explainQuality", "findLyrics")
 TOOLS = ("yt-dlp", "gallery-dl", "ffmpeg", "cwebp")
 MAX_LINKS = 200
 SAVING = threading.Lock()
@@ -39,7 +39,7 @@ TEST_LAUNCH = "--test-launch" in sys.argv[1:]
 
 def load_settings():
     s = {"outDir": str(DEFAULT_OUT), "askEachTime": False, "browser": "", "choices": {}, "appearance": "system",
-         "notify": True, "autoUpdate": True, "updateChecked": 0}
+         "notify": True, "explainQuality": True, "findLyrics": True, "autoUpdate": True, "updateChecked": 0}
     with contextlib.suppress(OSError, ValueError):  # none yet, or unreadable
         s.update(storage.read_json(SETTINGS_FILE))
     # Keep the choice made in 1.1, including an explicit opt-out.
@@ -115,6 +115,7 @@ def start_downloads(data):
         raise ValueError(f"That's {len(links)} links. Paste up to {MAX_LINKS} at a time.")
     fmt_id, out_dir, opts = what_to_make(data)
     browser = login()
+    opts["lyrics"] = load_settings()["findLyrics"]
     return [jobs.submit(u, fmt_id, out_dir, opts, bool(data.get("everything")), browser) for u in links]
 
 
@@ -138,14 +139,20 @@ def start_conversions(data):
 
 
 def advice(data):
-    """What a format would do to the sound of the first chosen file, before it's converted. Empty if there's nothing to say."""
-    path, fmt_id = Path(data.get("file") or ""), data.get("format")
-    if fmt_id not in FORMATS or FORMATS[fmt_id]["kind"] != "audio" or not path.is_file() or jobs.kind_of(path) != "media":
-        return ""
-    try:
-        return media.quality(fmt_id, clean(fmt_id, data), media.probe_input(path)["audio"])
-    except (OSError, ValueError, KeyError):  # converting it will say what's wrong
-        return ""
+    """What to say before converting: about the first chosen file whose sound the choice can't keep or add to."""
+    fmt_id, paths = data.get("format"), data.get("files") or []
+    if fmt_id not in FORMATS or FORMATS[fmt_id]["kind"] != "audio":
+        return None
+    for path in map(Path, paths[:20]):  # enough to notice, without reading a whole library first
+        if not path.is_file() or jobs.kind_of(path) != "media":
+            continue
+        try:
+            said = media.quality(fmt_id, clean(fmt_id, data), media.probe_input(path)["audio"])
+        except (OSError, ValueError, KeyError):  # converting it will say what's wrong
+            continue
+        if said:
+            return {**said, "text": f"{path.name}: {said['text']}"} if len(paths) > 1 else said
+    return None
 
 
 def what_to_make(data):
@@ -191,7 +198,7 @@ class Api:
         app = update.app_path()
         if not app:
             raise ValueError("Move Origo to your Applications folder and open it from there first." if tools.APP else
-                             "Open an installed copy of Origo to manage the Finder action.")
+                             "Open an installed copy of Origo to manage the Finder Quick Action.")
         return finder.configure(bool(enable), app)
 
     def jobs(self, known=()):
@@ -214,6 +221,9 @@ class Api:
 
     def convert(self, data):
         return start_conversions(data)
+
+    def instead(self, job_id):
+        jobs.instead(job_id, login())
 
     def cancel(self, job_id):
         jobs.cancel(job_id)

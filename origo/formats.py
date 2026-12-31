@@ -10,12 +10,12 @@ RATE = [(0, "Source"), (48000, "48 kHz"), (44100, "44.1 kHz")]
 DEPTH = {"16": "16-bit", "24": "24-bit", "32f": "32-bit float"}
 # What each choice means, in a line under the buttons.
 HINTS = {
-    "depth": {"16": "Plenty for listening, in a smaller file.",
-              "24": "Records quieter detail than 16-bit. Best for recording and mixing.",
-              "32f": "Also keeps peaks above 0 dB. For moving audio between music apps."},
-    "rate": {"0": "How many times a second the sound is measured. Source keeps it as it is, which is best.",
-             "48000": "The standard for video. It doesn't sound better than 44.1 kHz.",
-             "44100": "The standard for music and CDs."},
+    "depth": {"16": "Enough for listening, in a smaller file.",
+              "24": "Holds quieter detail than 16-bit. Good for recording and mixing.",
+              "32f": "Also keeps peaks above 0 dB. Good for editing in a DAW."},
+    "rate": {"0": "Keeps the source's own rate.",
+             "48000": "The usual rate for video. It doesn't sound better than 44.1 kHz.",
+             "44100": "The usual rate for music and CDs."},
 }
 
 GIF_SIZE = [(480, "480p"), (720, "720p"), (360, "360p"), (240, "240p")]
@@ -35,24 +35,24 @@ FORMATS = {
     "gif": dict(kind="video", name="GIF", codec="No sound", ext="gif", video="gif",
                 detail="For short clips. Much larger than the same clip as an MP4."),
     "wav": dict(kind="audio", name="WAV", codec="PCM", ext="wav", audio="pcm", depths=("16", "24", "32f"),
-                detail="Uncompressed audio, also called PCM. Best for Logic Pro."),
+                detail="Uncompressed audio, also called PCM. Opens in any DAW. Music may not show its lyrics."),
     "aiff": dict(kind="audio", name="AIFF", codec="PCM", ext="aiff", audio="pcm", depths=("16", "24"),
-                 detail="Uncompressed. Same audio as a WAV."),
+                 detail="Uncompressed, like WAV. Common in Apple's music apps."),
     "flac": dict(kind="audio", name="FLAC", codec="Lossless", ext="flac", audio="flac", depths=("16", "24"),
-                 detail="Same audio as a WAV, in a smaller file. Opens in Logic Pro."),
+                 detail="Lossless, in a smaller file than WAV. Opens in Logic Pro, but not in Music."),
     "alac": dict(kind="audio", name="M4A", codec="ALAC", ext="m4a", audio="alac", depths=("16", "24"),
-                 detail="Apple Lossless. Keeps the audio in a smaller file for Music and other Apple apps."),
+                 detail="Apple Lossless, in a smaller file than WAV. Opens in Music and Logic Pro."),
     "m4a": dict(kind="audio", name="M4A", codec="AAC", ext="m4a", audio="aac",
-                detail="Compressed. Kept exactly as it is when the source is already AAC."),
+                detail="Compressed. Made for Apple Music, with cover and lyrics. An AAC source is kept as it is."),
     "opus": dict(kind="audio", name="Opus", codec="Ogg", ext="opus", audio="opus",
-                 detail="Compressed. What YouTube usually uses. Logic Pro can't open it."),
+                 detail="Compressed. What YouTube usually sends. Logic Pro and Music can't open it."),
     "mp3": dict(kind="audio", name="MP3", codec="320 kbps", ext="mp3", audio="mp3",
                 detail="Compressed. Plays anywhere."),
     "original": dict(kind="image", name="Original", codec="As served", ext=None, links_only=True,
                      detail="The exact file the site serves."),
     "png": dict(kind="image", name="PNG", codec="Lossless", ext="png", image="png",
                 detail="Keeps transparency. Doesn't add quality to a JPG."),
-    "jpg": dict(kind="image", name="JPG", codec="Best quality", ext="jpg", image="mjpeg",
+    "jpg": dict(kind="image", name="JPG", codec="High quality", ext="jpg", image="mjpeg",
                 detail="Opens anywhere. Transparency becomes white."),
     "webp": dict(kind="image", name="WebP", codec="High quality", ext="webp", image="webp",
                  detail="For websites. Smaller than a JPG, and keeps transparency."),
@@ -74,6 +74,12 @@ FORMATS = {
                 detail="Opens on any computer, without the hidden files Mac zips add. "
                        "Video, MP3 and JPG files are already compressed, so they barely shrink."),
 }
+
+
+def short_name(fmt_id):
+    """A format in a few words. Two kinds of audio share M4A, so those say which."""
+    f = FORMATS[fmt_id]
+    return f"{f['name']} ({f['codec']})" if f["name"] == "M4A" else f["name"]
 
 
 def choices(fmt_id):

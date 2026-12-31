@@ -14,7 +14,7 @@ import Quartz
 from Foundation import NSURL
 
 from . import tools
-from .formats import FORMATS, audio_codecs
+from .formats import FORMATS, audio_codecs, clean, short_name
 from .plugins.yt_dlp_plugins.audio import audio_rank
 
 CODEC_NAMES = {"hevc": "H.265", "h264": "H.264", "av1": "AV1", "vp9": "VP9", "prores": "ProRes 422",
@@ -87,35 +87,83 @@ def probe(path, *, download=None, surround=False):
 
 
 LOSSLESS = ("flac", "alac", "wavpack", "ape", "tta", "truehd", "mlp")
-SAME_CODEC = {"aac": "M4A (AAC)", "opus": "Opus", "mp3": "MP3"}
+SAME_CODEC = {"aac": "m4a", "opus": "opus", "mp3": "mp3"}  # the format that keeps a compressed source as it is
+CLIPPED = 1.0  # dB over full scale. Less than that is rarely heard.
+
+
+def _exact(codec):
+    """Whether a codec holds whole-number samples exactly, so none of them can be above full scale."""
+    return codec in LOSSLESS or bool(re.match(r"pcm_[su]\d", codec))
 
 
 def quality(fmt_id, opts, a):
-    """What this choice does to the sound, if another one would keep more of it or make a smaller file. Usually nothing."""
+    """What to tell someone whose choice can't keep or add detail: a title, a few sentences and maybe a better choice.
+
+    Returns None when there's nothing to say, which is usually."""
     f = FORMATS[fmt_id]
     if f["kind"] != "audio" or not a:
-        return ""
-    codec, name, target = a["codec_name"], CODEC_NAMES.get(a["codec_name"], a["codec_name"]), f["name"]
+        return None
+    codec, target = a["codec_name"], short_name(fmt_id)
+    name = CODEC_NAMES.get(codec, codec)
     lossless_target = f["audio"] in ("pcm", "flac", "alac")
-    if codec not in LOSSLESS and not re.match(r"pcm_[sfu]\d", codec):
+
+    def say(title, text, fmt=None, shown=None, **change):
+        other = fmt or fmt_id  # it has choices of its own, so fill in any this one didn't have
+        instead = {"format": other, "opts": {**opts, **clean(other, {**opts, **change})}, "name": shown or short_name(other)} \
+            if fmt or change else None
+        return {"title": title, "text": text, "instead": instead}
+
+    if not (_exact(codec) or codec.startswith("pcm_f")):
         same = SAME_CODEC.get(codec) if a["channels"] <= 2 else None
+        smaller = f" {short_name(same)} keeps the source as it is, in a much smaller file." if same else ""
         if lossless_target:
-            return (f"The source is {name}, which is already compressed. {target} doesn't add quality."
-                    + (f" {same} sounds the same in a smaller file." if same else ""))
+            edit = (f"{target} still suits a DAW: every one opens it, and saving your work doesn't compress the sound again."
+                    if f["audio"] == "pcm" else "Saving your own edits in it doesn't compress the sound again.")
+            return say(f"{target} can't add quality",
+                       f"The source is {name}, so some detail is already gone. {edit}{smaller}",
+                       same if same in ("m4a", "mp3") else None)  # Logic Pro can't open the third, Opus
         if codec == f["audio"]:
-            return ""
-        return (f"The source is {name}. Compressing it again as {f['audio'].upper() if f['audio'] != 'opus' else 'Opus'} "
-                "loses a little more detail." + (f" {same} keeps it exactly." if same else ""))
+            return None
+        keeps = f" {short_name(same)} keeps the source as it is." if same else ""
+        return say("This loses a little detail",
+                   f"The source is {name}. Saving it as {target} compresses it a second time.{keeps}", same)
     if not lossless_target:
-        return f"The source is lossless. {target} removes some detail to save space. FLAC keeps everything."
+        return say(f"{target} leaves some detail out",
+                   f"The source is lossless. {target} removes some detail to make a smaller file. FLAC keeps all of it.", "flac")
     depth, wanted = 32 if codec.startswith("pcm_f") else bits(a), int(opts["depth"].rstrip("f"))
     if codec.startswith("pcm_f") and wanted < 32:
-        return "The source is 32-bit float. WAV at 32-bit float keeps everything, including peaks above 0 dB."
+        return say("Peaks could be cut off",
+                   f"The source is 32-bit float. {wanted}-bit cuts off anything above 0 dB. A 32-bit float WAV keeps it.",
+                   "wav", "32-bit float WAV", depth="32f")
     if wanted == 16 and depth > 16:
-        return f"The source is {depth}-bit. 24-bit keeps more of it."
+        return say("16-bit keeps less detail", f"The source is {depth}-bit. 24-bit keeps more of its quiet detail.",
+                   shown=f"24-bit {target}", depth="24")
     if opts.get("rate") and opts["rate"] < int(a["sample_rate"]):
-        return f"The source is {int(a['sample_rate']) / 1000:g} kHz. Choose Source under Sample rate to keep everything."
-    return ""
+        source = f"{int(a['sample_rate']) / 1000:g} kHz"
+        return say("A lower sample rate keeps less", f"The source is {source}. A lower rate leaves out its highest sounds.",
+                   shown=f"{target} at {source}", rate=0)
+    return None
+
+
+def check_sound(src, a):
+    """Decode a whole source. Returns whether part of it is damaged, and its highest peak in dB.
+
+    A copy never decodes the sound, and FFmpeg can drop a damaged piece of an Ogg file and still report success."""
+    code, log = tools.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "level+info", "-err_detect", "crccheck", "-i", str(src),
+                           "-map", f"0:{a['index']}", "-af",
+                           "aformat=sample_fmts=flt,astats=measure_perchannel=none:measure_overall=Peak_level",
+                           "-f", "null", "-"])
+    damaged = bool(code) or any(re.match(r"(\[[^\]]* @ [^\]]*\] )*\[(error|fatal)\]", x) for x in log)
+    peaks = [m[1] for x in log if (m := re.search(r"Peak level dB: (-?[\d.]+)", x))]
+    return damaged, float(peaks[-1]) if peaks else 0.0
+
+
+def clips(fmt_id, opts, a, peak):
+    """Whether saving in whole-number samples cuts the top off peaks. Decoded MP3, AAC and Opus often go above full scale."""
+    f = FORMATS[fmt_id]
+    whole = f["audio"] in ("flac", "alac") or f["audio"] == "pcm" and opts.get("depth") != "32f"
+    downmix = a["channels"] > 2 and not opts.get("surround")  # mixing to stereo scales the level, so the peak doesn't apply
+    return whole and not downmix and not _exact(a["codec_name"]) and peak > CLIPPED
 
 
 def left_out(fmt_id, info):
@@ -333,13 +381,13 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, art=None, make_
 
     if f["kind"] == "audio":
         if not a:
-            raise MediaError("There's no sound in that. Pick a video format instead.")
+            raise MediaError("There's no sound in that. Choose a video format instead.")
         if art and f["ext"] in ("mp3", "m4a", "flac", "aiff"):
             cmd += ["-i", str(art), "-map", f"0:{a['index']}", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
         else:
             cmd += ["-map", f"0:{a['index']}", "-vn"]
     elif not v:
-        raise MediaError("There's no video in that. Pick an audio format instead.")
+        raise MediaError("There's no video in that. Choose an audio format instead.")
     elif fmt_id == "gif":
         # A single split filter buffers the entire clip until the palette arrives at EOF.
         palette = dst.with_name("palette.png")
@@ -412,13 +460,15 @@ def _ogg_picture(art):
     """Ogg keeps a cover as text among its tags. macOS limits a command to 1 MB, so a very large one is left out."""
     data = art.read_bytes()
     if len(data) > 600_000:
-        return None
+        small = art.with_name("small.jpg")
+        if not image_cover(art, small, 800) or len(data := small.read_bytes()) > 600_000:
+            return None
     kind = _image_type(data).encode()
     head = struct.pack(">II", 3, len(kind)) + kind + struct.pack(">6I", 0, 0, 0, 0, 0, len(data))
     return base64.b64encode(head + data).decode()
 
 
-def _tag_wav(path, tags, art):
+def _tag_wav(path, tags, art, lyrics=""):
     """Add an ID3 tag to a WAV. macOS reads a WAV's usual text fields as Western European, which garbles everything else.
 
     ffmpeg can't write this one. The usual fields stay for programs that only know those."""
@@ -436,6 +486,8 @@ def _tag_wav(path, tags, art):
         frames += frame(b"TYER", b"\1" + text(tags["date"][:4]))
     if tags.get("comment"):
         frames += frame(b"COMM", b"\1eng" + text("") + b"\0\0" + text(tags["comment"]))
+    if lyrics:
+        frames += frame(b"USLT", b"\1eng" + text("") + b"\0\0" + text(lyrics))
     if art:
         data = art.read_bytes()
         frames += frame(b"APIC", b"\0" + _image_type(data).encode() + b"\0\3\0" + data)
@@ -482,8 +534,14 @@ def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct
     tools.check()
     result = probe(dst)
     _check_result(fmt_id, info, result)
+    if FORMATS[fmt_id]["kind"] == "audio":
+        damaged, peak = check_sound(src, info["audio"])
+        result["damaged"], result["clipped"] = damaged, clips(fmt_id, opts or {}, info["audio"], peak)
     if FORMATS[fmt_id]["ext"] == "wav":
-        _tag_wav(dst, result["format"].get("tags", {}), art)
+        # WAV's usual fields can't hold lyrics. Ogg keeps a file's own tags on the sound itself.
+        given = tags if tags is not None else {**info["format"].get("tags", {}), **info["audio"].get("tags", {})}
+        words = next((v for k, v in given.items() if k.lower().startswith("lyrics") and v), "")
+        _tag_wav(dst, result["format"].get("tags", {}), art, words)
     return result
 
 

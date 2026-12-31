@@ -71,7 +71,7 @@ def friendly(lines, fmt_id=None, browser=None):
     if OFFLINE_RE.search(text):
         return "Can't reach that site. Check the link and your connection."
     if LOGIN_RE.search(text) and not browser:
-        return "This site wants a login. Turn on “Use my login from” and try again."
+        return "This site wants a login. In Settings, choose a browser under “Use my login from” and try again."
     text = re.sub(r"https?://\S+", lambda m: public_link(m[0]), text, flags=re.I)
     return text[:300] or "Couldn't download that link."
 

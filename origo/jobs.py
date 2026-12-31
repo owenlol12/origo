@@ -15,7 +15,7 @@ from pathlib import Path
 
 from Foundation import NSURL, NSFileManager
 
-from . import archive, docs, fetch, media, storage, tools
+from . import archive, docs, fetch, lyrics, media, storage, tools
 from .formats import FORMATS, has_surround, label
 
 JOBS = {}
@@ -148,11 +148,11 @@ def kind_of(path):
     return "image" if ext in fetch.IMAGE_EXTS or ext in fetch.APPLE_EXTS else "media"
 
 
-WRONG_KIND = {"folder": "That's a folder. Pick Zip, or add the files inside it.",
-              "document": "That's a document. Pick Document or Zip.",
-              "pdf": "That's a PDF. Pick Document, Image or Zip.",
-              "image": "That's an image. Pick Image or Zip.",
-              "media": "That isn't {}. Pick Video, Audio or Zip."}
+WRONG_KIND = {"folder": "That's a folder. Choose Zip, or add the files inside it.",
+              "document": "That's a document. Choose Document or Zip.",
+              "pdf": "That's a PDF. Choose Document, Image or Zip.",
+              "image": "That's an image. Choose Image or Zip.",
+              "media": "That isn't {}. Choose Video, Audio or Zip."}
 
 
 # ---------- the queue ----------
@@ -227,17 +227,38 @@ def _source(request):
     return s if not request["local"] else [Path(p) for p in s] if isinstance(s, list) else Path(s)
 
 
+def suggest(job_id, fmt_id, opts, audio):
+    """Note what's worth telling about a link's sound, now that it has been read. The page shows it once."""
+    if advice := media.quality(fmt_id, opts, audio):
+        with LOCK:
+            JOBS[job_id].setdefault("advice", advice)
+
+
+def instead(job_id, browser=None):
+    """Save a link again with the choice its advice suggested. What's already saved stays."""
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job or not (choice := (job.get("advice") or {}).get("instead")):
+            return None
+        r = job["request"]
+    return submit(_source(r), choice["format"], r["dir"], choice["opts"], r["everything"], browser)
+
+
 def accept(job_id, offer, browser=None):
-    """Run a finished job again with something it offered: "surround", or "everything" in the link."""
+    """Run a finished job again with something it offered: "surround", "float" or "everything" in the link."""
     with LOCK:
         job = JOBS.get(job_id)
         if not job or offer not in [o["id"] for o in job["offers"]]:
             return None
         job["offers"] = [o for o in job["offers"] if o["id"] != offer]
         r = job["request"]
-    opts = {**r["opts"], "surround": True} if offer == "surround" else r["opts"]
+    fmt_id, opts = r["format"], r["opts"]
+    if offer == "surround":
+        opts = {**opts, "surround": True}
+    elif offer == "float":
+        fmt_id, opts = "wav", {**opts, "depth": "32f"}
     saved = _saved(job) if offer == "everything" else None
-    return submit(_source(r), r["format"], r["dir"], opts, r["everything"] or offer == "everything", browser, saved=saved)
+    return submit(_source(r), fmt_id, r["dir"], opts, r["everything"] or offer == "everything", browser, saved=saved)
 
 
 def add_offer(job_id, offer, text, button):
@@ -376,10 +397,10 @@ def update(job_id, **kw):
         tools.check()  # a buffered progress line or the transition to conversion raced Pause
 
 
-def add_file(job_id, path, specs, source, item=None, quality=""):
+def add_file(job_id, path, specs, source, item=None, warning=""):
     entry = {"path": str(path), "name": path.name, "specs": specs, "source": source}
-    if quality:  # apart from the job's note, which means something was left out and the original has to stay
-        entry["quality"] = quality
+    if warning:  # something is wrong with the sound, so an original has to stay
+        entry["warning"] = warning
     if item:
         entry["item"] = item
     with LOCK:
@@ -539,13 +560,28 @@ def _download_progress(job_id):
     return progress
 
 
-def _metadata(info, url):
+def _metadata(info, url, fmt_id):
+    # A number typed before a song's title ("2. Name") is its place on the release, so it goes in that field instead.
+    if FORMATS[fmt_id]["kind"] == "audio" and (m := re.match(r"(\d{1,2})\.\s+(?=\S)", info.get("title") or "")):
+        info["title"] = info["title"][m.end():]
+        info["track_number"] = info.get("track_number") or int(m[1])
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
             "album": info.get("album"), "genre": info.get("genre"), "date": info.get("upload_date"),
+            "track": info.get("track_number"),
             "comment": fetch.public_link(info.get("webpage_url") or url)}
     tags = {k: clean_text(v) for k, v in tags.items()}
+    # Sites give 20150123, which the Music app and Spotlight read as one enormous year.
+    tags["date"] = re.sub(r"^(\d{4})(\d\d)(\d\d)$", r"\1-\2-\3", tags["date"])
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
     return tags, channels
+
+
+def _add_lyrics(tags, info, fmt_id, opts):
+    """Put the song's words with an audio download's tags. Returns where they came from."""
+    if FORMATS[fmt_id]["kind"] != "audio" or not opts.get("lyrics"):
+        return ""
+    tags["lyrics"], found = lyrics.find(info)
+    return found
 
 
 def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, total):
@@ -560,27 +596,29 @@ def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, tota
         if not cover_path(job_id) and (art := fetch.cover(folder)):
             set_cover(job_id, art)
 
-    def convert_audio(src, tags):
+    def convert_audio(src, tags, info):
+        found = _add_lyrics(tags, info, fmt_id, opts)
         probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
         out = src.parent / f"out.{FORMATS[fmt_id]['ext']}"
         result = media.convert(fmt_id, src, out, probed, opts, tags, cover=fetch.cover(src.parent))
-        return out, probed, result
+        return out, probed, result, found
 
     def publish():
         future, item, title, channels = pending.popleft()
         try:
-            out, probed, result = future.result()
-            _publish_media(job_id, out, probed, result, title, fmt_id, out_dir, opts, channels, item)
+            out, probed, result, found = future.result()
+            suggest(job_id, fmt_id, opts, probed["audio"])
+            _publish_media(job_id, out, probed, result, title, fmt_id, out_dir, opts, channels, item, found)
             shutil.rmtree(out.parent, ignore_errors=True)
         except media.MediaError as e:
             failed.append(str(e))
 
     def ready(url, src, info):
         tools.check()
-        tags, channels = _metadata(info, url)
+        tags, channels = _metadata(info, url, fmt_id)
         item, title = keys[url], info.get("title")
         if audio:
-            pending.append((tools.submit(pool, convert_audio, src, tags), item, title, channels))
+            pending.append((tools.submit(pool, convert_audio, src, tags, info), item, title, channels))
             if len(pending) >= SLOTS:
                 publish()
         else:
@@ -605,19 +643,21 @@ def run_stream(job_id, url, fmt_id, out_dir, tmp, opts, browser, item=None):
     update(job_id, status="downloading", progress=0)
     src, info = fetch.stream(url, fmt_id, tmp, opts, browser, on_progress=_download_progress(job_id),
                              on_title=lambda t: update(job_id, title=t), on_cover=lambda p: set_cover(job_id, p))
-    tags, channels = _metadata(info, url)
+    tags, channels = _metadata(info, url, fmt_id)
     count = info.get("playlist_count") or 0
     offer_all = count > 1 and item is None
     if offer_all:
         item = fetch._item_key(info, info.get("webpage_url") or url)
     probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
-    note = finish(job_id, src, probed, info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item)
+    suggest(job_id, fmt_id, opts, probed["audio"])
+    found = _add_lyrics(tags, info, fmt_id, opts)
+    note = finish(job_id, src, probed, info.get("title"), fmt_id, out_dir, tmp, opts, tags, channels, item, found)
     if offer_all:
         add_offer(job_id, "everything", f"This is the first of {count} in that link.", f"Save all {count}")
     return note
 
 
-def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels=0, item=None):
+def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels=0, item=None, found=""):
     """Turn a source file into the chosen format and put it in the folder. Returns a note, if there's one to give."""
     f, want = FORMATS[fmt_id], opts.get("resolution")
     media.check_space(fmt_id, probed, out_dir, want)
@@ -637,13 +677,13 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
             ENCODER.release()
     else:
         result = go()
-    return _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item)
+    return _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item, found)
 
 
-def _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item):
+def _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, channels, item, found=""):
     f, want = FORMATS[fmt_id], opts.get("resolution")
     tools.check()
-    specs = media.describe(result)
+    specs = media.describe(result) + (f" · lyrics from {found}" if found else "")
     if f["kind"] == "audio":
         source = media.describe({**probed, "video": None})
     else:
@@ -651,8 +691,11 @@ def _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, cha
         if not cover_path(job_id):
             set_cover(job_id, out)
     tools.check()
-    add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source, item,
-             media.quality(fmt_id, opts, probed["audio"]))
+    warning = "Part of the source is damaged, so you may hear a click or a gap." if result.get("damaged") else ""
+    add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source, item, warning)
+    if result.get("clipped"):
+        add_offer(job_id, "float", f"The loudest peaks were cut off at {opts['depth']}-bit. A 32-bit float WAV keeps them.",
+                  "Save as 32-bit float WAV")
     channels = max(channels, (probed["audio"] or {}).get("channels", 0))
     if channels > 2 and not opts.get("surround") and has_surround(fmt_id):
         add_offer(job_id, "surround", f"Saved in stereo. The source also has {media.CHANNELS.get(channels, 'surround')}.",
@@ -696,7 +739,7 @@ def run_images(job_id, url, fmt_id, out_dir, tmp, everything, browser):
     if failed and len(failed) == len(found):
         raise media.MediaError(failed[0])
     if note and note.startswith("Stopped at"):
-        add_offer(job_id, "everything", note, "Save them all")
+        add_offer(job_id, "everything", note, "Save all")
         note = ""
     update(job_id, note=" ".join(x for x in (note, f"{len(failed)} couldn't be converted." if failed else "") if x))
 
@@ -828,9 +871,12 @@ def trash(job_id, sources):
         busy = {p for i, j in JOBS.items() if i != job_id and j["status"] not in ENDED and j["request"]["local"]
                 for p in ([j["request"]["source"]] if isinstance(j["request"]["source"], str) else j["request"]["source"])}
         note = job["note"]
+        flawed = any(f.get("warning") for f in job["files"])
         outputs = [Path(f["path"]) for f in job["files"]]
     if note:  # pictures left out of a document, a smaller source, and so on
         return update(job_id, note=f"{note} The original was kept.")
+    if flawed:
+        return update(job_id, note="The original was kept.")
     # Saving a zip inside its input folder is supported. Moving that folder would take the zip too.
     if not all(p.is_file() for p in outputs):
         return update(job_id, note="A saved file has moved. The originals were kept.")

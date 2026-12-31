@@ -8,15 +8,20 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Audio downloads include the cover, and the album and genre when the site gives them.
-- Origo says when a format can't add quality or loses some, and names a better choice. It says so before converting your
-  own files, and beside each saved audio file.
+- Audio downloads include lyrics when Origo finds them on LRCLIB or in the description. The Music app shows them from
+  M4A and MP3 files. They aren't time-synced. You can turn this off in Settings.
+- A note appears when a format can't add quality or leaves some out, and offers a better choice.
+- Origo checks the sound it saves. It says when part of a source is damaged, and offers 32-bit float WAV when the loudest
+  peaks would be cut off.
 - A line under Bit depth and Sample rate explains what each choice means.
+- A number in front of a song's title, such as “2.”, is saved as its track number.
 
 ### Fixed
 
 - Titles and artists in Korean, Chinese, Japanese, accented letters and emoji are readable in WAV files on a Mac.
 - Titles that a site sends as separate letter parts are saved as whole characters.
 - Your own files keep their covers when converted to WAV, AIFF and Opus.
+- Downloads show the right release year in the Music app.
 
 ## [1.3.0] - 2026-12-22
 
