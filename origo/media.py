@@ -86,7 +86,7 @@ def probe(path, *, download=None, surround=False):
     }
 
 
-LOSSLESS = ("flac", "alac", "wavpack", "ape", "tta", "truehd", "mlp")
+LOSSLESS = ("flac", "alac", "wavpack", "ape", "tta", "truehd", "mlp", "wmalossless", "dts-hd ma")
 SAME_CODEC = {"aac": "m4a", "opus": "opus", "mp3": "mp3"}  # the format that keeps a compressed source as it is
 CLIPPED = 1.0  # dB over full scale. Less than that is rarely heard.
 
@@ -96,6 +96,10 @@ def _exact(codec):
     return codec in LOSSLESS or bool(re.match(r"pcm_[su]\d", codec))
 
 
+def _codec(a):
+    return "dts-hd ma" if a.get("profile") == "DTS-HD MA" else a["codec_name"]
+
+
 def quality(fmt_id, opts, a):
     """What to tell someone whose choice can't keep or add detail: a title, a few sentences and maybe a better choice.
 
@@ -103,7 +107,7 @@ def quality(fmt_id, opts, a):
     f = FORMATS[fmt_id]
     if f["kind"] != "audio" or not a:
         return None
-    codec, target = a["codec_name"], short_name(fmt_id)
+    codec, target = _codec(a), short_name(fmt_id)
     name = CODEC_NAMES.get(codec, codec)
     lossless_target = f["audio"] in ("pcm", "flac", "alac")
 
@@ -129,11 +133,11 @@ def quality(fmt_id, opts, a):
                    f"The source is {name}. Saving it as {target} compresses it a second time.{keeps}", same)
     if not lossless_target:
         return say(f"{target} leaves some detail out",
-                   f"The source is lossless. {target} removes some detail to make a smaller file. FLAC keeps all of it.", "flac")
+                   f"The source is lossless. {target} removes some detail to make a smaller file. M4A (ALAC) keeps it.", "alac")
     depth, wanted = 32 if codec.startswith("pcm_f") else bits(a), int(opts["depth"].rstrip("f"))
     if codec.startswith("pcm_f") and wanted < 32:
         return say("Peaks could be cut off",
-                   f"The source is 32-bit float. {wanted}-bit cuts off anything above 0 dB. A 32-bit float WAV keeps it.",
+                   f"The source is floating point. {wanted}-bit cuts off anything above 0 dB. A 32-bit float WAV keeps it.",
                    "wav", "32-bit float WAV", depth="32f")
     if wanted == 16 and depth > 16:
         return say("16-bit keeps less detail", f"The source is {depth}-bit. 24-bit keeps more of its quiet detail.",
@@ -145,17 +149,22 @@ def quality(fmt_id, opts, a):
     return None
 
 
-def check_sound(src, a):
+def check_sound(src, a, pictures=()):
     """Decode a whole source. Returns whether part of it is damaged, and its highest peak in dB.
+    Errors about the picture, named in `pictures` by codec, don't count.
 
     A copy never decodes the sound, and FFmpeg can drop a damaged piece of an Ogg file and still report success."""
     code, log = tools.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "level+info", "-err_detect", "crccheck", "-i", str(src),
                            "-map", f"0:{a['index']}", "-af",
                            "aformat=sample_fmts=flt,astats=measure_perchannel=none:measure_overall=Peak_level",
                            "-f", "null", "-"])
-    damaged = bool(code) or any(re.match(r"(?:\[[^\]]*\] )*\[(?:error|fatal)\]", x) for x in log)
-    peaks = [m[1] for x in log if (m := re.search(r"Peak level dB: (-?[\d.]+)", x))]
-    return damaged, float(peaks[-1]) if peaks else 0.0
+    peaks = [m[1] for x in log if (m := re.search(r"Peak level dB: (-?[\d.]+|-inf)", x))]
+    if not peaks:  # the check itself didn't run, so there's nothing to report
+        return False, 0.0
+    picture = tuple(f"[{name} @ " for name in pictures)
+    damaged = bool(code) or any(
+        re.match(r"(?:\[[^\]]*\] )*\[(?:error|fatal)\]", x) and not x.startswith(picture) for x in log)
+    return damaged, float(peaks[-1])
 
 
 def clips(fmt_id, opts, a, peak):
@@ -163,7 +172,7 @@ def clips(fmt_id, opts, a, peak):
     f = FORMATS[fmt_id]
     whole = f["audio"] in ("flac", "alac") or f["audio"] == "pcm" and opts.get("depth") != "32f"
     downmix = a["channels"] > 2 and not opts.get("surround")  # mixing to stereo scales the level, so the peak doesn't apply
-    return whole and not downmix and not _exact(a["codec_name"]) and peak > CLIPPED
+    return whole and not downmix and not _exact(_codec(a)) and peak > (0 if _codec(a).startswith("pcm_f") else CLIPPED)
 
 
 def left_out(fmt_id, info):
@@ -535,7 +544,7 @@ def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct
     result = probe(dst)
     _check_result(fmt_id, info, result)
     if FORMATS[fmt_id]["kind"] == "audio":
-        damaged, peak = check_sound(src, info["audio"])
+        damaged, peak = check_sound(src, info["audio"], [s["codec_name"] for s in (info.get("video"), info.get("cover")) if s])
         result["damaged"], result["clipped"] = damaged, clips(fmt_id, opts or {}, info["audio"], peak)
     if FORMATS[fmt_id]["ext"] == "wav":
         # WAV's usual fields can't hold lyrics. Ogg keeps a file's own tags on the sound itself.

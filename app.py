@@ -151,7 +151,8 @@ def advice(data):
         except (OSError, ValueError, KeyError):  # converting it will say what's wrong
             continue
         if said:
-            return {**said, "text": f"{path.name}: {said['text']}"} if len(paths) > 1 else said
+            # The other files may be better than this one, so a one-click alternative is only offered for a single file.
+            return {**said, "text": f"{path.name}: {said['text']}", "instead": None} if len(paths) > 1 else said
     return None
 
 

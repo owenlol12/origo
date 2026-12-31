@@ -29,7 +29,7 @@ ENCODERS = ("prores_videotoolbox,hevc_videotoolbox,h264_videotoolbox,libx264,lib
             "rawvideo,wrapped_avframe,srt,ass,ssa,movtext,webvtt")
 FILTERS = ("scale,scale_vt,crop,fps,format,hwupload,hwdownload,split,drawbox,overlay,palettegen,paletteuse,aresample,"
            "aformat,anull,null,copy,trim,atrim,setpts,asetpts,transpose,transpose_vt,hflip,vflip,rotate,setsar,"
-           "sidedata,asidedata,concat,channelmap")
+           "sidedata,asidedata,concat,channelmap,astats")
 
 
 def download(cache, *parts):

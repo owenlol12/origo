@@ -67,7 +67,7 @@ Review the selection and output format in Origo before converting.
   A matching codec breaks ties. Origo copies compatible audio without re-encoding it, including
   AAC and Apple Lossless in MP4 and Opus and Vorbis in WebM.
 - Audio files carry the title, artist and cover. Audio downloads carry lyrics too, when Origo finds them on
-  [LRCLIB](https://lrclib.net) or in the description. It sends LRCLIB the title, artist and length, and you can turn this
+  [LRCLIB](https://lrclib.net) or in the description. It sends LRCLIB the title, artist (or uploader) and length, and you can turn this
   off in Settings. The Music app shows these lyrics from M4A and MP3 files, without time-syncing.
 - If a format can't add quality or loses some, Origo says so in a note and offers a better choice. It also checks the
   sound for damaged parts and for peaks that get cut off.

@@ -4,6 +4,7 @@ Run:  python3 -m unittest discover tests
 """
 import contextlib
 import functools
+import http.client
 import http.server
 import io
 import json
@@ -482,7 +483,7 @@ class Offline(unittest.TestCase):
                 (said("wav", aac), "WAV can't add quality", "M4A (AAC) keeps the source", ("m4a", {})),
                 (said("wav", {**aac, "codec_name": "opus"}), "WAV can't add quality", "Opus keeps the source", None),
                 (said("mp3", aac), "This loses a little detail", "a second time", ("m4a", {})),
-                (said("mp3", pcm), "MP3 leaves some detail out", "FLAC keeps all of it", ("flac", {})),
+                (said("mp3", pcm), "MP3 leaves some detail out", "M4A (ALAC) keeps it", ("alac", {})),
                 (said("wav", pcm, depth="16"), "16-bit keeps less detail", "24-bit", ("wav", {"depth": "24"})),
                 (said("flac", pcm, rate=48000), "A lower sample rate keeps less", "96 kHz", ("flac", {"rate": 0})),
                 (said("aiff", {**pcm, "codec_name": "pcm_f32le"}), "Peaks could be cut off", "above 0 dB",
@@ -583,7 +584,7 @@ class Offline(unittest.TestCase):
     def test_saving_again_with_the_advised_choice(self):
         for name, codec in (("again.m4a", "aac"), ("again.flac", "flac"), ("again.opus", "libopus")):
             ff("-f", "lavfi", "-i", "sine=r=48000:d=1", "-ac", "2", "-c:a", codec, self.web / name)
-        for name, fmt, wanted in (("again.m4a", "wav", "aac"), ("again.flac", "mp3", "flac"), ("again.flac", "m4a", "flac")):
+        for name, fmt, wanted in (("again.m4a", "wav", "aac"), ("again.flac", "mp3", "alac"), ("again.flac", "m4a", "alac")):
             with self.subTest(name, fmt=fmt):
                 self.out = Path(tempfile.mkdtemp(dir=self.dir.name))
                 job = self.grab(name, fmt)
@@ -598,6 +599,45 @@ class Offline(unittest.TestCase):
             self.out = Path(tempfile.mkdtemp(dir=self.dir.name))
             job = self.grab(name, fmt)
             self.assertIsNone(jobs.instead(next(i for i, j in jobs.public_jobs().items() if j == job)))
+
+    def test_lyrics_never_fail_a_download(self):
+        class Cut:
+            def __enter__(self):
+                raise http.client.IncompleteRead(b"")
+
+            def __exit__(self, *args):
+                pass
+
+        verses = "\n".join(["a line of the song \ud83d\0"] * 12)
+        info = {"title": "Fun \ud83d", "artist": "Someone", "duration": 100, "description": verses}
+        with unittest.mock.patch("urllib.request.urlopen", return_value=Cut()):
+            tags = {}
+            self.assertEqual(jobs._add_lyrics(tags, info, "mp3", {"lyrics": True}), "the description")
+        self.assertEqual(tags["lyrics"], "\n".join(["a line of the song "] * 12))
+        with unittest.mock.patch("urllib.request.urlopen") as asked:
+            self.assertEqual(lyrics.from_database({**info, "duration": 3600}), "")  # a mix or a talk isn't looked up
+        asked.assert_not_called()
+
+    def test_lists_are_not_taken_for_lyrics(self):
+        for line in ("00:01:00 A song", "[01:00] A song", "A song 3:45", "Bass - A person", "2 cups of flour", "- an item"):
+            with self.subTest(line):
+                self.assertEqual(lyrics.from_description("\n".join([line] * 15)), "")
+
+    def test_one_click_never_chooses_for_several_files(self):
+        ff("-f", "lavfi", "-i", "sine=d=1", self.web / "a.mp3")
+        ff("-f", "lavfi", "-i", "sine=d=1", self.web / "b.wav")
+        one, both = [str(self.web / "a.mp3")], [str(self.web / "a.mp3"), str(self.web / "b.wav")]
+        self.assertIsNotNone(app.advice({"format": "wav", "files": one})["instead"])
+        self.assertIsNone(app.advice({"format": "wav", "files": both})["instead"])
+
+    def test_a_sound_check_that_cannot_run_reports_nothing(self):
+        with unittest.mock.patch.object(media.tools, "run", return_value=(1, ["[AVFilterGraph @ 0x1] [error] No such filter"])):
+            self.assertEqual(media.check_sound("x", {"index": 0}), (False, 0.0))
+        log = ["[h264 @ 0x1] [error] non-existing PPS 0 referenced", "[info] Peak level dB: -3.0"]
+        with unittest.mock.patch.object(media.tools, "run", return_value=(0, log)):
+            self.assertEqual(media.check_sound("x", {"index": 1}, ["h264"]), (False, -3.0))
+        with unittest.mock.patch.object(media.tools, "run", return_value=(0, log)):
+            self.assertEqual(media.check_sound("x", {"index": 1}), (True, -3.0))
 
     def test_opus_keeps_a_very_large_cover(self):
         src, cover = self.out / "big.flac", self.out / "big.jpg"

@@ -21,7 +21,7 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Titles and artists in Korean, Chinese, Japanese, accented letters and emoji are readable in WAV files on a Mac.
 - Titles that a site sends as separate letter parts are saved as whole characters.
 - Your own files keep their covers when converted to WAV, AIFF and Opus.
-- Downloads show the right release year in the Music app.
+- The Music app shows a download’s year, taken from its release or upload date.
 
 ## [1.3.0] - 2026-12-22
 

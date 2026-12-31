@@ -149,6 +149,8 @@ addEventListener('keydown', (e) => {
 // Says what a choice can't do for the sound. Your own files are asked about before converting. A link is only known
 // once it has been read, so its note arrives while it's being saved and never holds it up.
 let awaited = [], popups = Promise.resolve(); // the job ids of each Download still to hear about
+// One note at a time, so a link's note can't take over the one a file is waiting on.
+const inTurn = (ask) => { const next = popups.then(ask); popups = next.catch(() => {}); return next; };
 const shortName = (f) => (f.name === 'M4A' ? `M4A (${f.codec})` : f.name);
 async function explain(note, go, instead, cancel) {
   const box = $('#quality');
@@ -160,14 +162,14 @@ async function explain(note, go, instead, cancel) {
   box.returnValue = '';
   box.showModal();
   await new Promise((resolve) => { box.onclose = resolve; });
-  if ($('#qualityMute').checked) save({ explainQuality: false });
+  if ($('#qualityMute').checked) await save({ explainQuality: false });
   return box.returnValue;
 }
 function hear(id, j) {
   const ids = awaited.find((set) => set.has(id));
   if (!j.advice || !ids) return;
   awaited = awaited.filter((set) => set !== ids); // once for each Download, however many links it had
-  popups = popups.then(async () => {
+  inTurn(async () => {
     if (!settings.explainQuality) return;
     const { instead } = j.advice;
     const answer = await explain(j.advice, `Keep ${shortName({ name: j.label[0], codec: j.label[1] })}`, instead ? `Also save as ${instead.name}` : '', false);
@@ -287,7 +289,7 @@ $('#f').onsubmit = async (e) => {
         const paths = files.map((x) => x.path);
         const note = settings.explainQuality && await api().advice({ ...what, files: paths });
         const { instead } = note || {};
-        const answer = note ? await explain(note, `Convert to ${shortName(f)}`, instead ? `Convert to ${instead.name}` : '', true) : 'go';
+        const answer = note ? await inTurn(() => explain(note, `Convert to ${shortName(f)}`, instead ? `Convert to ${instead.name}` : '', true)) : 'go';
         if (answer) {
           const chosen = answer === 'instead' ? { ...instead.opts, format: instead.format, outDir } : what;
           await api().convert({ ...chosen, files: paths, trash: $('#trash').checked });
@@ -330,7 +332,7 @@ function row(id, j) {
   const third = !over ? `<div class="track"><i style="transform:scaleX(${j.progress / 100})"></i></div>`
     : j.status === 'cancelled' ? line(['Cancelled'])
     : j.error ? `<div class="meta bad wrap">${esc(j.error)}</div>`
-    : first?.source && first.source !== first.specs ? line(`From ${first.source}`.split(' · ')) : '';
+    : first?.source && first.source !== first.specs.split(' · lyrics from ')[0] ? line(`From ${first.source}`.split(' · ')) : '';
   const pause = j.status === 'paused' ? button('Resume download', `data-resume="${id}"`, 'M8 5v14l11-7z')
     : j.status === 'downloading' ? button('Pause download', `data-pause="${id}"`, 'M9 6v12M15 6v12') : '';
   const action = !over ? pause + button('Cancel', `data-cancel="${id}"`, 'M7 7l10 10M17 7L7 17')

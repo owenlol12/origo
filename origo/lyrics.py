@@ -4,16 +4,20 @@ Only plain lyrics. Music shows time-synced ones from its own catalog, not from a
 """
 import json
 import re
+import threading
+import time
 import urllib.request
 from urllib.parse import urlencode
 
-from . import __version__
+from . import __version__, tools
 
 DATABASE = "https://lrclib.net/api/get"  # free and open, with no key
 # What video and music sites add to a title, which a lyrics database doesn't have.
 EXTRA = re.compile(r"\s*[(\[](?:official|lyrics?|audio|video|visuali[sz]er|mv|m/v)\b[^)\]]*[)\]]", re.I)
 LINK = re.compile(r"https?://|www\.|\w\.(?:com|net|kr)\b|(?<!\w)[@#]\w", re.I)
-LISTED = re.compile(r"\d{1,2}[:.)]\d*\s|[^:]{2,25}:\s")  # a line of a tracklist, or of credits
+# A line of a tracklist, of credits or of a list: a time, a number or bullet at the start, "Role: name" or "Role - name".
+LISTED = re.compile(r"\d{1,2}:\d\d|^(?:\d{1,3}(?:[.)]|\s)|[-*•]\s)|^[^:]{2,25}:\s|^[^-–—]{2,25}\s[-–—]\s")
+LONGEST = 15 * 60  # seconds. Anything longer is a mix or a talk, so it isn't looked up
 
 
 def find(info):
@@ -32,16 +36,26 @@ def from_database(info):
     if not artist and " - " in title:
         artist, title = title.split(" - ", 1)
     artist = (artist or info.get("uploader") or "").strip()
-    if not (title and artist and info.get("duration")):
+    if not (title and artist and 0 < (info.get("duration") or 0) <= LONGEST):
         return ""
-    query = urlencode({"track_name": title, "artist_name": artist, "duration": round(info["duration"])})
-    request = urllib.request.Request(f"{DATABASE}?{query}", headers={"User-Agent": f"Origo/{__version__}"})
-    try:
-        with urllib.request.urlopen(request, timeout=8) as response:
-            found = json.load(response)
-        return (found.get("plainLyrics") or "").strip()
-    except (OSError, ValueError, AttributeError):  # not there, offline or unreadable: the song is saved without
-        return ""
+    answer = []
+
+    def ask():
+        try:
+            query = urlencode({"track_name": title, "artist_name": artist, "duration": round(info["duration"])}, errors="ignore")
+            request = urllib.request.Request(f"{DATABASE}?{query}", headers={"User-Agent": f"Origo/{__version__}"})
+            with urllib.request.urlopen(request, timeout=8) as response:
+                answer.append(str(json.load(response).get("plainLyrics") or "").strip())
+        except Exception:  # not there, offline, cut short or unreadable: the song is saved without
+            pass
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    deadline = time.monotonic() + 8
+    while asking.is_alive() and time.monotonic() < deadline:  # Cancel and Quit don't wait for a slow reply
+        tools.check()
+        asking.join(0.1)
+    return answer[0] if answer else ""
 
 
 def from_description(text):
@@ -50,6 +64,6 @@ def from_description(text):
     full = [line for line in lines if line]
     if len(full) < 12 or any(LINK.search(line) for line in full):
         return ""
-    if sum(map(len, full)) / len(full) > 60 or sum(bool(LISTED.match(line)) for line in full) > len(full) / 5:
+    if sum(map(len, full)) / len(full) > 60 or sum(bool(LISTED.search(line)) for line in full) > len(full) / 5:
         return ""  # paragraphs, a tracklist or credits
     return "\n".join(lines)

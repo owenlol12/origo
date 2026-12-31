@@ -566,7 +566,7 @@ def _metadata(info, url, fmt_id):
         info["title"] = info["title"][m.end():]
         info["track_number"] = info.get("track_number") or int(m[1])
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
-            "album": info.get("album"), "genre": info.get("genre"), "date": info.get("upload_date"),
+            "album": info.get("album"), "genre": info.get("genre"), "date": info.get("release_date") or info.get("upload_date"),
             "track": info.get("track_number"),
             "comment": fetch.public_link(info.get("webpage_url") or url)}
     tags = {k: clean_text(v) for k, v in tags.items()}
@@ -580,7 +580,8 @@ def _add_lyrics(tags, info, fmt_id, opts):
     """Put the song's words with an audio download's tags. Returns where they came from."""
     if FORMATS[fmt_id]["kind"] != "audio" or not opts.get("lyrics"):
         return ""
-    tags["lyrics"], found = lyrics.find(info)
+    words, found = lyrics.find(info)
+    tags["lyrics"] = clean_text(words)
     return found
 
 

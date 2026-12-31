@@ -281,6 +281,35 @@ test('a link is explained once for each Download, without holding it up', async 
   assert.equal(seen.length, 2);
 });
 
+test('a link note waits its turn behind the question about your own files', async () => {
+  const { node, api, run } = audioForm('links');
+  const box = node('#quality'), shown = [], rows = [];
+  let close;
+  box.showModal = () => {
+    shown.push(node('#qualityText').textContent);
+    close = () => { box.returnValue = ''; box.onclose(); };
+  };
+  const tick = () => new Promise(setImmediate);
+  api.download = async () => ['a'];
+  api.jobs = async () => rows;
+  node('#links').value = 'https://example.com/a';
+  await node('#f').onsubmit({ preventDefault() {} });
+  api.advice = async () => ({ title: 'T', text: 'About your file.', instead: null });
+  run("setMode('files'); addFiles([{ path: 'x', name: 'x', kind: 'media' }])");
+  const converting = node('#f').onsubmit({ preventDefault() {} });
+  await tick();
+  rows.push(['a', { status: 'converting', progress: 0, files: [], title: 'a', label: ['WAV', 'PCM'], url: '', offers: [],
+    cover: 0, advice: { title: 'T', text: 'About the link.', instead: null } }]);
+  await run('poll()');
+  await tick();
+  assert.deepEqual(shown, ['About your file.']);
+  close();
+  await converting;
+  await tick();
+  assert.deepEqual(shown, ['About your file.', 'About the link.']);
+  close();
+});
+
 test('a file with damaged sound is marked in its row, as text', () => {
   const { run } = form();
   const html = (names) => run(`row('job1', { status:'done', title:'A', label:['WAV'], offers:[], url:'',
