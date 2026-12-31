@@ -153,7 +153,7 @@ def check_sound(src, a):
                            "-map", f"0:{a['index']}", "-af",
                            "aformat=sample_fmts=flt,astats=measure_perchannel=none:measure_overall=Peak_level",
                            "-f", "null", "-"])
-    damaged = bool(code) or any(re.match(r"(\[[^\]]* @ [^\]]*\] )*\[(error|fatal)\]", x) for x in log)
+    damaged = bool(code) or any(re.match(r"(?:\[[^\]]*\] )*\[(?:error|fatal)\]", x) for x in log)
     peaks = [m[1] for x in log if (m := re.search(r"Peak level dB: (-?[\d.]+)", x))]
     return damaged, float(peaks[-1]) if peaks else 0.0
 
