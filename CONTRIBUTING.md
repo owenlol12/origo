@@ -112,6 +112,7 @@ Use `!` before the colon for a breaking change, as in `feat!: replace the settin
 Explain the migration in the body. A `BREAKING CHANGE:` footer also signals a major release.
 
 Keep a pull request to one change. CI checks its title because it becomes the squash commit subject.
+Editing the title or description doesn't start CI again. If the title check failed, fix the title, then push or reopen.
 If a user would notice the change, add a line under **Unreleased** in `CHANGELOG.md`.
 
 ## Release

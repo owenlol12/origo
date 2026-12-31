@@ -1,0 +1,32 @@
+name: Standalone app
+on:
+  pull_request:
+    paths:
+      - app.py
+      - requirements.txt
+      - origo/**
+      - ui/**
+      - tests/**
+      - packaging/**
+      - .github/workflows/standalone.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  standalone:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Signed for this machine only. Releases are signed and notarized on the maintainer's Mac.
+      - name: Build and check the standalone app
+        run: packaging/standalone/build.sh
+      # Homebrew comes after the build, so the build can't lean on it. It only makes the test files.
+      - run: brew install ffmpeg yt-dlp gallery-dl webp
+      - name: Run the tests with the app's own helpers
+        run: ORIGO_TEST_APP="$PWD/dist/standalone/Origo.app" build/standalone/venv/bin/python -m unittest discover tests
