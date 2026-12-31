@@ -289,7 +289,9 @@ $('#f').onsubmit = async (e) => {
         const paths = files.map((x) => x.path);
         const note = settings.explainQuality && await api().advice({ ...what, files: paths });
         const { instead } = note || {};
-        const answer = note ? await inTurn(() => explain(note, `Convert to ${shortName(f)}`, instead ? `Convert to ${instead.name}` : '', true)) : 'go';
+        // The note may have been turned off while this one waited its turn.
+        const answer = note ? await inTurn(() => (settings.explainQuality
+          ? explain(note, `Convert to ${shortName(f)}`, instead ? `Convert to ${instead.name}` : '', true) : 'go')) : 'go';
         if (answer) {
           const chosen = answer === 'instead' ? { ...instead.opts, format: instead.format, outDir } : what;
           await api().convert({ ...chosen, files: paths, trash: $('#trash').checked });

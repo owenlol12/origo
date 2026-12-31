@@ -633,6 +633,8 @@ class Offline(unittest.TestCase):
     def test_a_sound_check_that_cannot_run_reports_nothing(self):
         with unittest.mock.patch.object(media.tools, "run", return_value=(1, ["[AVFilterGraph @ 0x1] [error] No such filter"])):
             self.assertEqual(media.check_sound("x", {"index": 0}), (False, 0.0))
+        with unittest.mock.patch.object(media.tools, "run", return_value=(1, ["[aac @ 0x1] [error] Invalid data"])):
+            self.assertEqual(media.check_sound("x", {"index": 0}), (True, 0.0))  # nothing at all decoded
         log = ["[h264 @ 0x1] [error] non-existing PPS 0 referenced", "[info] Peak level dB: -3.0"]
         with unittest.mock.patch.object(media.tools, "run", return_value=(0, log)):
             self.assertEqual(media.check_sound("x", {"index": 1}, ["h264"]), (False, -3.0))

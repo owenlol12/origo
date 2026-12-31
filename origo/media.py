@@ -132,8 +132,10 @@ def quality(fmt_id, opts, a):
         return say("This loses a little detail",
                    f"The source is {name}. Saving it as {target} compresses it a second time.{keeps}", same)
     if not lossless_target:
+        better, shown, change = ("wav", "32-bit float WAV", {"depth": "32f"}) if codec.startswith("pcm_f") else ("alac", None, {})
         return say(f"{target} leaves some detail out",
-                   f"The source is lossless. {target} removes some detail to make a smaller file. M4A (ALAC) keeps it.", "alac")
+                   f"The source is lossless. {target} removes some detail to make a smaller file. "
+                   f"{shown or short_name(better)} keeps it.", better, shown, **change)
     depth, wanted = 32 if codec.startswith("pcm_f") else bits(a), int(opts["depth"].rstrip("f"))
     if codec.startswith("pcm_f") and wanted < 32:
         return say("Peaks could be cut off",
@@ -159,8 +161,8 @@ def check_sound(src, a, pictures=()):
                            "aformat=sample_fmts=flt,astats=measure_perchannel=none:measure_overall=Peak_level",
                            "-f", "null", "-"])
     peaks = [m[1] for x in log if (m := re.search(r"Peak level dB: (-?[\d.]+|-inf)", x))]
-    if not peaks:  # the check itself didn't run, so there's nothing to report
-        return False, 0.0
+    if not peaks:  # nothing decoded, unless this FFmpeg can't run the check at all
+        return bool(code) and not any("No such filter" in x for x in log), 0.0
     picture = tuple(f"[{name} @ " for name in pictures)
     damaged = bool(code) or any(
         re.match(r"(?:\[[^\]]*\] )*\[(?:error|fatal)\]", x) and not x.startswith(picture) for x in log)
