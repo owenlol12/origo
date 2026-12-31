@@ -8,6 +8,15 @@ from pathlib import Path
 RESOLUTION = [(0, "Source"), (2160, "2160p"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p")]
 RATE = [(0, "Source"), (48000, "48 kHz"), (44100, "44.1 kHz")]
 DEPTH = {"16": "16-bit", "24": "24-bit", "32f": "32-bit float"}
+# What each choice means, in a line under the buttons.
+HINTS = {
+    "depth": {"16": "Plenty for listening, in a smaller file.",
+              "24": "Records quieter detail than 16-bit. Best for recording and mixing.",
+              "32f": "Also keeps peaks above 0 dB. For moving audio between music apps."},
+    "rate": {"0": "How many times a second the sound is measured. Source keeps it as it is, which is best.",
+             "48000": "The standard for video. It doesn't sound better than 44.1 kHz.",
+             "44100": "The standard for music and CDs."},
+}
 
 GIF_SIZE = [(480, "480p"), (720, "720p"), (360, "360p"), (240, "240p")]
 GROUP = {"zip": [("one", "One zip"), ("each", "One per item")], "pdf-image": [("each", "One per image"), ("one", "All in one")]}
@@ -26,7 +35,7 @@ FORMATS = {
     "gif": dict(kind="video", name="GIF", codec="No sound", ext="gif", video="gif",
                 detail="For short clips. Much larger than the same clip as an MP4."),
     "wav": dict(kind="audio", name="WAV", codec="PCM", ext="wav", audio="pcm", depths=("16", "24", "32f"),
-                detail="Uncompressed. Best for Logic Pro."),
+                detail="Uncompressed audio, also called PCM. Best for Logic Pro."),
     "aiff": dict(kind="audio", name="AIFF", codec="PCM", ext="aiff", audio="pcm", depths=("16", "24"),
                  detail="Uncompressed. Same audio as a WAV."),
     "flac": dict(kind="audio", name="FLAC", codec="Lossless", ext="flac", audio="flac", depths=("16", "24"),
@@ -147,5 +156,6 @@ def public():
     return [{"id": k, "kind": f["kind"], "name": f["name"], "codec": f["codec"], "detail": f["detail"],
              "linksOnly": f.get("links_only", False), "filesOnly": f.get("files_only", False),
              "surround": has_surround(k),
-             "choices": [{"id": c, "options": o, "default": default(c, o)} for c, o in choices(k).items()]}
+             "choices": [{"id": c, "options": o, "default": default(c, o), "hints": HINTS.get(c, {})}
+                         for c, o in choices(k).items()]}
             for k, f in FORMATS.items()]

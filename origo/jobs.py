@@ -47,12 +47,13 @@ ENCODER = threading.Lock()  # video encodes run one at a time; they share one ha
 
 def clean_text(text):
     """Some sites cut a title in the middle of an emoji. Half of one can't be saved anywhere."""
-    return str(text or "").encode("utf-8", "ignore").decode().replace("\0", "")
+    text = str(text or "").encode("utf-8", "ignore").decode().replace("\0", "")
+    return unicodedata.normalize("NFC", text)  # some sites send Korean and accents in pieces, which older programs show apart
 
 
 def safe_name(text, limit=150):
     """A title as a filename: readable, no path separators, not hidden, at most `limit` bytes."""
-    text = unicodedata.normalize("NFC", clean_text(text))
+    text = clean_text(text)
     text = re.sub(r"[/\\:]", "-", text)
     text = re.sub(r"[\x00-\x1f\x7f]", "", text)
     text = re.sub(r"\s+", " ", text).strip().lstrip(".")
@@ -375,8 +376,10 @@ def update(job_id, **kw):
         tools.check()  # a buffered progress line or the transition to conversion raced Pause
 
 
-def add_file(job_id, path, specs, source, item=None):
+def add_file(job_id, path, specs, source, item=None, quality=""):
     entry = {"path": str(path), "name": path.name, "specs": specs, "source": source}
+    if quality:  # apart from the job's note, which means something was left out and the original has to stay
+        entry["quality"] = quality
     if item:
         entry["item"] = item
     with LOCK:
@@ -538,7 +541,8 @@ def _download_progress(job_id):
 
 def _metadata(info, url):
     tags = {"title": info.get("title"), "artist": info.get("artist") or info.get("uploader"),
-            "date": info.get("upload_date"), "comment": fetch.public_link(info.get("webpage_url") or url)}
+            "album": info.get("album"), "genre": info.get("genre"), "date": info.get("upload_date"),
+            "comment": fetch.public_link(info.get("webpage_url") or url)}
     tags = {k: clean_text(v) for k, v in tags.items()}
     channels = max((f.get("audio_channels") or 0 for f in info.get("formats") or []), default=0)
     return tags, channels
@@ -553,15 +557,13 @@ def _run_batch(job_id, batch, destinations, fmt_id, out_dir, opts, browser, tota
 
     def start(folder, title):
         update(job_id, title=title, status="downloading", progress=0, speed="", left=0)
-        if not cover_path(job_id):
-            cover = next((p for p in folder.glob("cover.*") if fetch._is_image(p)), None)
-            if cover:
-                set_cover(job_id, cover)
+        if not cover_path(job_id) and (art := fetch.cover(folder)):
+            set_cover(job_id, art)
 
     def convert_audio(src, tags):
         probed = media.probe(src, download=fmt_id, surround=opts.get("surround", False))
         out = src.parent / f"out.{FORMATS[fmt_id]['ext']}"
-        result = media.convert(fmt_id, src, out, probed, opts, tags)
+        result = media.convert(fmt_id, src, out, probed, opts, tags, cover=fetch.cover(src.parent))
         return out, probed, result
 
     def publish():
@@ -623,7 +625,8 @@ def finish(job_id, src, probed, name, fmt_id, out_dir, tmp, opts, tags, channels
     update(job_id, status="converting", progress=0, speed="", left=0)
 
     def go():
-        return media.convert(fmt_id, src, out, probed, opts, tags, on_progress=lambda p: update(job_id, progress=p))
+        return media.convert(fmt_id, src, out, probed, opts, tags, on_progress=lambda p: update(job_id, progress=p),
+                             cover=fetch.cover(src.parent) if tags is not None else None)
 
     if f["kind"] == "video" and probed["video"] and not media.copies_video(fmt_id, probed["video"], want):
         while not ENCODER.acquire(timeout=0.1):
@@ -648,7 +651,8 @@ def _publish_media(job_id, out, probed, result, name, fmt_id, out_dir, opts, cha
         if not cover_path(job_id):
             set_cover(job_id, out)
     tools.check()
-    add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source, item)
+    add_file(job_id, save_as(out, out_dir, safe_name(name), f["ext"]), specs, source, item,
+             media.quality(fmt_id, opts, probed["audio"]))
     channels = max(channels, (probed["audio"] or {}).get("channels", 0))
     if channels > 2 and not opts.get("surround") and has_surround(fmt_id):
         add_offer(job_id, "surround", f"Saved in stereo. The source also has {media.CHANNELS.get(channels, 'surround')}.",

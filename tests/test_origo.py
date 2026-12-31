@@ -403,6 +403,71 @@ class Offline(unittest.TestCase):
                     self.assertTrue(tags(self.make(song, fmt))["cover"])
         self.assertIn("2020-05-06", tags(self.make(film, "mp4-h264"))["format"]["tags"]["creation_time"])
 
+    def test_wav_text_and_cover_survive_on_macos(self):
+        # Korean in pieces, as some sites send it, and a flag made of two emoji.
+        title, artist = "\u1112\u1161\u11ab\u1100\u1173\u11af", "Test \U0001f1f0\U0001f1f7"
+        src, cover, out = self.web / "plain.flac", self.web / "photo.jpg", self.out / "out.wav"
+        ff("-f", "lavfi", "-i", "sine=d=1", src)
+        tags, _ = jobs._metadata({"title": title, "uploader": artist, "upload_date": "20200102"}, "https://example.com/a")
+        self.assertEqual(tags["title"], "\ud55c\uae00")
+        tools.begin()
+        media.convert("wav", src, out, media.probe(src), clean("wav", {}), tags, cover=cover)
+        data = out.read_bytes()
+        self.assertEqual(int.from_bytes(data[4:8], "little"), len(data) - 8)
+        chunks, at = {}, 12
+        while at < len(data):
+            size = int.from_bytes(data[at + 4:at + 8], "little")
+            chunks[data[at:at + 4]] = data[at + 8:at + 8 + size]
+            at += 8 + size + size % 2
+        self.assertEqual(at, len(data))
+        self.assertIn(b"TIT2", chunks[b"ID3 "])
+        self.assertIn("\ud55c\uae00".encode("utf-16"), chunks[b"ID3 "])
+        self.assertIn(artist.encode("utf-16"), chunks[b"ID3 "])
+        again = media.probe(out)
+        self.assertEqual(again["cover"]["codec_name"], "mjpeg")
+        self.assertAlmostEqual(media.duration(again), 1, places=2)
+        # A file of your own is fixed the same way, and its samples stay the same.
+        kept = self.make(out, "wav", depth="16")[1][0]
+        self.assertIn("\ud55c\uae00".encode("utf-16"), kept.read_bytes())
+        self.assertTrue(media.probe(kept)["cover"])
+
+    def test_downloaded_audio_has_its_artist_and_cover(self):
+        src = self.web / "plain2.flac"
+        ff("-f", "lavfi", "-i", "sine=d=1", src)
+        tools.begin()
+        for fmt in (k for k, f in FORMATS.items() if f["kind"] == "audio"):
+            with self.subTest(fmt):
+                out = self.out / f"{fmt}.{FORMATS[fmt]['ext']}"
+                media.convert(fmt, src, out, media.probe(src), clean(fmt, {}), {"title": "Tune", "artist": "Someone"},
+                              cover=self.web / "photo.jpg")
+                info = media.probe(out)
+                found = {k.lower(): v for k, v in {**info["audio"].get("tags", {}), **info["format"].get("tags", {})}.items()}
+                self.assertEqual((found["title"], found["artist"]), ("Tune", "Someone"))
+                self.assertTrue(info["cover"])
+                self.assertAlmostEqual(media.duration(info), 1, delta=0.1)
+
+    def test_quality_advice_only_when_another_choice_is_better(self):
+        aac = {"codec_name": "aac", "channels": 2, "sample_rate": "44100"}
+        pcm = {"codec_name": "pcm_s24le", "bits_per_sample": 24, "channels": 2, "sample_rate": "96000"}
+        said = lambda fmt, a, **o: media.quality(fmt, clean(fmt, o), a)  # noqa: E731
+        self.assertIn("M4A (AAC) sounds the same", said("wav", aac))
+        self.assertIn("loses a little more", said("mp3", aac))
+        self.assertIn("FLAC keeps everything", said("mp3", pcm))
+        self.assertIn("24-bit", said("wav", pcm, depth="16"))
+        self.assertIn("96 kHz", said("flac", pcm, rate=48000))
+        self.assertIn("above 0 dB", said("aiff", {**pcm, "codec_name": "pcm_f32le"}))
+        for fine in (said("m4a", aac), said("wav", pcm), said("flac", pcm), said("mp4-h264", aac), said("wav", None)):
+            self.assertEqual(fine, "")
+
+    def test_quality_advice_never_keeps_an_original_from_the_trash(self):
+        src = self.web / "lossy.mp3"
+        ff("-f", "lavfi", "-i", "sine=d=1", src)
+        job, _ = self.make(src, "wav")
+        self.assertIn("already compressed", job["files"][0]["quality"])
+        self.assertEqual(job["note"], "")
+        self.assertIn("already compressed", app.advice({"file": str(src), "format": "wav"}))
+        self.assertEqual(app.advice({"file": str(self.web / "page.html"), "format": "wav"}), "")
+
     def test_print_colours_match_macos(self):
         src, right = self.web / "print.jpg", self.web / "print.png"
         subprocess.run(["sips", "--matchTo", "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc", "-s", "format", "jpeg",
@@ -1029,7 +1094,7 @@ class Offline(unittest.TestCase):
         items = {fetch._item_key({}, url): url for url in urls}
         started = threading.Event()
 
-        def convert(*args):
+        def convert(*args, **kwargs):
             tools.run([sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(30)"],
                       lambda line: started.set())
 

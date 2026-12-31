@@ -166,3 +166,31 @@ test('release notes are rendered as text and Finder errors restore the old switc
   assert.equal(toggle.disabled, false);
   assert.equal(node('#msg').textContent, 'An edited action exists');
 });
+
+test('advice covers the first chosen audio file, and an old answer never replaces a new one', async () => {
+  const { node, api, run } = form(), waiting = [];
+  api.advice = (data) => new Promise((resolve) => waiting.push({ data, resolve }));
+  run(`formats = [{ id: 'wav', kind: 'audio', detail: '', choices: [{ id: 'depth', default: '24',
+    options: [['16', '16-bit'], ['24', '24-bit']], hints: { 16: 'Small', 24: 'Quiet' } }] }]`);
+  node('input[name=kind]:checked').value = 'audio';
+  node('input[name=format]:checked').value = 'wav';
+  run('showKind()');
+  assert.match(node('#choices').innerHTML, /Quiet/);
+  const first = waiting.length - 1, hint = {};
+  node('#choices').onchange({ target: { name: 'depth', value: '16', closest: () => ({ querySelector: () => null, nextElementSibling: hint }) } });
+  assert.equal(hint.textContent, 'Small');
+  assert.equal(waiting.at(-1).data.depth, '16');
+  assert.equal(waiting.at(-1).data.file, 'a');
+  waiting.at(-1).resolve('New');
+  await new Promise(setImmediate);
+  waiting[first].resolve('Old');
+  await new Promise(setImmediate);
+  assert.match(node('#advice').textContent, /New$/);
+});
+
+test('a saved file shows its quality note as text', () => {
+  const { run } = form();
+  const html = run(`row('job1', { status:'done', files:[{ name:'a.wav', specs:'PCM', source:'AAC', quality:'<b>No gain' }],
+    title:'A', label:['WAV'], offers:[], url:'' })`);
+  assert.match(html, /&lt;b&gt;No gain/);
+});

@@ -20,7 +20,7 @@ from pathlib import Path
 import webview
 from webview.dom import DOMEventHandler
 
-from origo import finder, jobs, mac, storage, tools, update
+from origo import finder, jobs, mac, media, storage, tools, update
 from origo.fetch import BROWSERS
 from origo.formats import FORMATS, clean, public
 
@@ -137,6 +137,17 @@ def start_conversions(data):
     return [jobs.submit(p, fmt_id, out_dir, opts) for p in sources]
 
 
+def advice(data):
+    """What a format would do to the sound of the first chosen file, before it's converted. Empty if there's nothing to say."""
+    path, fmt_id = Path(data.get("file") or ""), data.get("format")
+    if fmt_id not in FORMATS or FORMATS[fmt_id]["kind"] != "audio" or not path.is_file() or jobs.kind_of(path) != "media":
+        return ""
+    try:
+        return media.quality(fmt_id, clean(fmt_id, data), media.probe_input(path)["audio"])
+    except (OSError, ValueError, KeyError):  # converting it will say what's wrong
+        return ""
+
+
 def what_to_make(data):
     missing = [t for t in TOOLS if not tools.APP and not shutil.which(t)]
     if missing:
@@ -197,6 +208,9 @@ class Api:
 
     def download(self, data):
         return start_downloads(data)
+
+    def advice(self, data):
+        return advice(data)
 
     def convert(self, data):
         return start_conversions(data)

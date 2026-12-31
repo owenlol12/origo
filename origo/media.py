@@ -1,10 +1,12 @@
 """Reading media files with ffprobe and converting them with ffmpeg."""
+import base64
 import json
 import os
 import re
 import shutil
 import struct
 import subprocess
+import unicodedata
 import wave
 
 import objc
@@ -82,6 +84,38 @@ def probe(path, *, download=None, surround=False):
         "cover": next((s for s in streams if s["codec_type"] == "video" and cover(s)), None),
         "tracks": len(tracks), "subtitles": sum(s["codec_type"] == "subtitle" for s in streams),
     }
+
+
+LOSSLESS = ("flac", "alac", "wavpack", "ape", "tta", "truehd", "mlp")
+SAME_CODEC = {"aac": "M4A (AAC)", "opus": "Opus", "mp3": "MP3"}
+
+
+def quality(fmt_id, opts, a):
+    """What this choice does to the sound, if another one would keep more of it or make a smaller file. Usually nothing."""
+    f = FORMATS[fmt_id]
+    if f["kind"] != "audio" or not a:
+        return ""
+    codec, name, target = a["codec_name"], CODEC_NAMES.get(a["codec_name"], a["codec_name"]), f["name"]
+    lossless_target = f["audio"] in ("pcm", "flac", "alac")
+    if codec not in LOSSLESS and not re.match(r"pcm_[sfu]\d", codec):
+        same = SAME_CODEC.get(codec) if a["channels"] <= 2 else None
+        if lossless_target:
+            return (f"The source is {name}, which is already compressed. {target} doesn't add quality."
+                    + (f" {same} sounds the same in a smaller file." if same else ""))
+        if codec == f["audio"]:
+            return ""
+        return (f"The source is {name}. Compressing it again as {f['audio'].upper() if f['audio'] != 'opus' else 'Opus'} "
+                "loses a little more detail." + (f" {same} keeps it exactly." if same else ""))
+    if not lossless_target:
+        return f"The source is lossless. {target} removes some detail to save space. FLAC keeps everything."
+    depth, wanted = 32 if codec.startswith("pcm_f") else bits(a), int(opts["depth"].rstrip("f"))
+    if codec.startswith("pcm_f") and wanted < 32:
+        return "The source is 32-bit float. WAV at 32-bit float keeps everything, including peaks above 0 dB."
+    if wanted == 16 and depth > 16:
+        return f"The source is {depth}-bit. 24-bit keeps more of it."
+    if opts.get("rate") and opts["rate"] < int(a["sample_rate"]):
+        return f"The source is {int(a['sample_rate']) / 1000:g} kHz. Choose Source under Sample rate to keep everything."
+    return ""
 
 
 def left_out(fmt_id, info):
@@ -289,8 +323,8 @@ def _audio_args(fmt_id, a, opts):
     return args + (["-af", ",".join(chain)] if chain else [])
 
 
-def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=False, software=False):
-    """The ffmpeg command that turns a file into the chosen format. tags=None keeps the file's own tags."""
+def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, art=None, make_palette=False, software=False):
+    """The ffmpeg command that turns a file into the chosen format. tags=None keeps the file's own tags. art is a JPG or PNG."""
     f, v, a, opts = FORMATS[fmt_id], info["video"], info["audio"], opts or {}
     cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y", "-xerror", "-abort_on", "empty_output_stream"]
     if v and f["kind"] == "video" and to_sdr(fmt_id, v):
@@ -300,12 +334,10 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=Fa
     if f["kind"] == "audio":
         if not a:
             raise MediaError("There's no sound in that. Pick a video format instead.")
-        cmd += ["-map", f"0:{a['index']}"]
-        cover = info.get("cover")
-        if tags is None and cover and cover["codec_name"] in ("mjpeg", "png") and f["ext"] in ("mp3", "m4a", "flac"):
-            cmd += ["-map", f"0:{cover['index']}", "-c:v", "copy", "-disposition:v", "attached_pic"]
+        if art and f["ext"] in ("mp3", "m4a", "flac", "aiff"):
+            cmd += ["-i", str(art), "-map", f"0:{a['index']}", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
         else:
-            cmd.append("-vn")
+            cmd += ["-map", f"0:{a['index']}", "-vn"]
     elif not v:
         raise MediaError("There's no video in that. Pick an audio format instead.")
     elif fmt_id == "gif":
@@ -333,6 +365,8 @@ def ffmpeg_args(fmt_id, src, dst, info, opts=None, tags=None, *, make_palette=Fa
         cmd += ["-map_metadata", f"0:s:{a['index']}"]  # Ogg keeps the title and artist on the sound itself
     elif f["kind"] == "video" and (made := info["format"].get("tags", {}).get("creation_time")):
         cmd += ["-metadata", f"creation_time={made}"]
+    if art and f["ext"] == "opus" and (picture := _ogg_picture(art)):
+        cmd += ["-metadata", f"METADATA_BLOCK_PICTURE={picture}"]
     if f["ext"] in ("mp4", "mov", "m4a"):
         cmd += ["-movflags", "+faststart"]
     if f["ext"] == "wav":
@@ -356,9 +390,74 @@ def check_space(fmt_id, info, folder, resolution=0):
         raise MediaError(f"This ProRes file needs about {need / 1e9:.0f} GB, and only {free / 1e9:.0f} GB is free.")
 
 
-def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct: None):
+def _artwork(src, info, cover, folder):
+    """A JPG or PNG to put inside an audio file: a download's own cover, or the one the user's file already has."""
+    art = folder / "artwork.jpg"
+    if cover:
+        return art if image_cover(cover, art, 1000) else None
+    found = info.get("cover")
+    if not found or found["codec_name"] not in ("mjpeg", "png"):
+        return None
+    art = art.with_suffix(".png" if found["codec_name"] == "png" else ".jpg")
+    code, _ = tools.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(src), "-map", f"0:{found['index']}",
+                         "-c", "copy", "-frames:v", "1", "-update", "1", str(art)])
+    return art if not code and art.exists() and art.stat().st_size else None
+
+
+def _image_type(data):
+    return "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+
+
+def _ogg_picture(art):
+    """Ogg keeps a cover as text among its tags. macOS limits a command to 1 MB, so a very large one is left out."""
+    data = art.read_bytes()
+    if len(data) > 600_000:
+        return None
+    kind = _image_type(data).encode()
+    head = struct.pack(">II", 3, len(kind)) + kind + struct.pack(">6I", 0, 0, 0, 0, 0, len(data))
+    return base64.b64encode(head + data).decode()
+
+
+def _tag_wav(path, tags, art):
+    """Add an ID3 tag to a WAV. macOS reads a WAV's usual text fields as Western European, which garbles everything else.
+
+    ffmpeg can't write this one. The usual fields stay for programs that only know those."""
+    def frame(name, body):
+        return name + struct.pack(">IH", len(body), 0) + body
+
+    def text(value):
+        return unicodedata.normalize("NFC", value).encode("utf-16")  # with the byte order mark ID3 asks for
+
+    tags, frames = {k.lower(): v for k, v in tags.items()}, b""
+    for key, name in (("title", b"TIT2"), ("artist", b"TPE1"), ("album", b"TALB"), ("genre", b"TCON"), ("track", b"TRCK")):
+        if tags.get(key):
+            frames += frame(name, b"\1" + text(tags[key]))
+    if re.match(r"\d{4}", tags.get("date", "")):
+        frames += frame(b"TYER", b"\1" + text(tags["date"][:4]))
+    if tags.get("comment"):
+        frames += frame(b"COMM", b"\1eng" + text("") + b"\0\0" + text(tags["comment"]))
+    if art:
+        data = art.read_bytes()
+        frames += frame(b"APIC", b"\0" + _image_type(data).encode() + b"\0\3\0" + data)
+    if not frames or len(frames) >= 1 << 28:
+        return
+    size = bytes(len(frames) >> shift & 127 for shift in (21, 14, 7, 0))
+    body = b"ID3\3\0\0" + size + frames
+    with path.open("r+b") as f:
+        head, end = f.read(12), f.seek(0, os.SEEK_END)
+        # A WAV over 4 GB keeps its size somewhere else, and has no room for more here.
+        if head[:4] != b"RIFF" or head[8:] != b"WAVE" or end + len(body) + 10 >= 1 << 32:
+            return
+        f.write(b"\0" * (end % 2) + b"ID3 " + struct.pack("<I", len(body)) + body + b"\0" * (len(body) % 2))
+        end = f.tell()
+        f.seek(4)
+        f.write(struct.pack("<I", end - 8))
+
+
+def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct: None, cover=None):
     """Return the checked output probe. A successful process can still report a partial input."""
     total = duration(info)
+    art = _artwork(src, info, cover, dst.parent) if FORMATS[fmt_id]["kind"] == "audio" else None
 
     def line(text):
         key, _, val = text.partition("=")
@@ -370,7 +469,7 @@ def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct
 
     software = os.environ.get("ORIGO_H264_ENCODER") == "libx264"
     for first_pass in ([True, False] if fmt_id == "gif" else [False]):
-        cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags, make_palette=first_pass, software=software)
+        cmd = ffmpeg_args(fmt_id, src, dst, info, opts, tags, art=art, make_palette=first_pass, software=software)
         code, log = tools.run(cmd, line)
         if code and "h264_videotoolbox" in cmd and any("h264_videotoolbox" in x for x in log):
             # Unsupported dimensions or an unavailable hardware session. Only the temporary file is overwritten.
@@ -383,6 +482,8 @@ def convert(fmt_id, src, dst, info, opts=None, tags=None, on_progress=lambda pct
     tools.check()
     result = probe(dst)
     _check_result(fmt_id, info, result)
+    if FORMATS[fmt_id]["ext"] == "wav":
+        _tag_wav(dst, result["format"].get("tags", {}), art)
     return result
 
 
@@ -480,7 +581,7 @@ def probe_image(path):
     return probe(path)
 
 
-def image_cover(path, dst):
+def image_cover(path, dst, size=320):
     """Read an embedded preview or downsample the first image without starting ffmpeg."""
     tools.check()
     with objc.autorelease_pool():
@@ -488,7 +589,7 @@ def image_cover(path, dst):
         if not src or not Quartz.CGImageSourceGetCount(src):
             return False
         options = {Quartz.kCGImageSourceCreateThumbnailFromImageIfAbsent: True,
-                   Quartz.kCGImageSourceCreateThumbnailWithTransform: True, Quartz.kCGImageSourceThumbnailMaxPixelSize: 320}
+                   Quartz.kCGImageSourceCreateThumbnailWithTransform: True, Quartz.kCGImageSourceThumbnailMaxPixelSize: size}
         image = Quartz.CGImageSourceCreateThumbnailAtIndex(src, 0, options)
         return bool(image) and write_jpeg(image, dst, 0.85)
 

@@ -52,6 +52,11 @@ def _is_image(path):
     return path.suffix[1:].lower() in IMAGE_EXTS
 
 
+def cover(folder):
+    """The artwork saved beside a download, if the site had any."""
+    return next((p for p in folder.glob("cover.*") if _is_image(p)), None)
+
+
 def _ytdlp(*args, browser=None):
     return ["yt-dlp", "--ignore-config", "--no-colors", *_cookies(browser), *args]
 
@@ -123,9 +128,8 @@ def stream(url, fmt_id, tmp, opts, browser=None, on_title=lambda t: None, on_pro
 
     def start(folder, title):
         on_title(title)
-        cover = next((p for p in folder.glob("cover.*") if _is_image(p)), None)
-        if cover:
-            on_cover(cover)
+        if art := cover(folder):
+            on_cover(art)
 
     code, log = _download([url], fmt_id, tmp, opts, browser, template, start, on_progress, saved.append)
     if code or not saved or not saved[-1].is_file():

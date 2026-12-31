@@ -36,12 +36,22 @@ function showFormat(jump) {
     const on = c.options.some(([value]) => value === was[c.id]) ? was[c.id] : c.default;
     return `<fieldset><legend>${{ resolution: 'Resolution', depth: 'Bit depth', rate: 'Sample rate', group: 'Make' }[c.id]}</legend>
       <div class="pick bar small"><i class="bead"></i>${c.options.map(([value, label]) => `<label>
-        <input type="radio" name="${c.id}" value="${value}" ${value === on ? 'checked' : ''}><span>${esc(label)}</span></label>`).join('')}</div></fieldset>`;
+        <input type="radio" name="${c.id}" value="${value}" ${value === on ? 'checked' : ''}><span>${esc(label)}</span></label>`).join('')}</div>
+      ${c.hints?.[on] ? `<p class="hint">${esc(c.hints[on])}</p>` : ''}</fieldset>`;
   }).join('');
   $('#surroundRow').hidden = !f.surround;
   $('#surround').checked = !!was.surround;
   settle($('#formats'), jump === true);
   document.querySelectorAll('#choices .pick').forEach((g) => settle(g, true));
+  advise();
+}
+// For your own files, say before converting if this format can't keep or add quality.
+let asked = 0;
+async function advise() {
+  const f = current(), file = memory.mode === 'files' && f.kind === 'audio' ? files[0] : null, ask = ++asked;
+  const text = file ? await api().advice({ ...mine()[f.id], format: f.id, file: file.path }).catch(() => '') : '';
+  if (ask !== asked) return; // another choice was made meanwhile
+  $('#advice').textContent = text && files.length > 1 ? `${file.name}: ${text}` : text;
 }
 function showKind(jump) {
   const kind = picked('kind'), list = formats.filter((f) => f.kind === kind && !(memory.mode === 'files' ? f.linksOnly : f.filesOnly));
@@ -76,7 +86,9 @@ $('#formats').onchange = showFormat;
 $('#choices').onchange = (e) => {
   const { name, value } = e.target;
   mine()[current().id][name] = ['depth', 'group'].includes(name) ? value : Number(value);
-  remember(); settle(e.target.closest('.pick'));
+  const pick = e.target.closest('.pick'), hint = pick.nextElementSibling;
+  if (hint) hint.textContent = current().choices.find((c) => c.id === name).hints[value];
+  remember(); settle(pick); advise();
 };
 $('#surround').onchange = (e) => { mine()[current().id].surround = e.target.checked; remember(); };
 $('#everything').onchange = (e) => { memory.links.everything = e.target.checked; remember(); };
@@ -195,7 +207,7 @@ let files = []; // { path, name }
 function showFiles() {
   $('#list').innerHTML = files.map((f, i) => `<li><span title="${esc(f.path)}">${esc(f.name)}</span>
     <button type="button" class="pill" data-drop="${i}" aria-label="Remove ${esc(f.name)}">Remove</button></li>`).join('');
-  count();
+  count(); advise();
 }
 function addFiles(more) { // app.py calls this too, when files are dropped on the window or the Dock icon
   if (more.length && memory.mode !== 'files') setMode('files');
@@ -301,6 +313,7 @@ function row(id, j) {
     ${line(second)}${third}
   </div>
   <div class="actions">${action}</div>
+  ${first?.quality ? `<div class="more meta wrap">${esc(first.quality)}</div>` : ''}
   ${j.note ? `<div class="more meta wrap">${esc(j.note)}</div>` : ''}
   ${(over && j.offers || []).map((o) => `<div class="more"><span class="meta wrap">${esc(o.text)}</span>
     <button type="button" class="pill" data-accept="${id}" data-offer="${o.id}">${esc(o.button)}</button></div>`).join('')}

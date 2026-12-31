@@ -5,6 +5,19 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Audio downloads include the cover, and the album and genre when the site gives them.
+- Origo says when a format can't add quality or loses some, and names a better choice. It says so before converting your
+  own files, and beside each saved audio file.
+- A line under Bit depth and Sample rate explains what each choice means.
+
+### Fixed
+
+- Titles and artists in Korean, Chinese, Japanese, accented letters and emoji are readable in WAV files on a Mac.
+- Titles that a site sends as separate letter parts are saved as whole characters.
+- Your own files keep their covers when converted to WAV, AIFF and Opus.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

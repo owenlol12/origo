@@ -66,6 +66,8 @@ Review the selection and output format in Origo before converting.
   If only lossy streams are available, it compares the site's audio quality ratings, bitrate and sample rate.
   A matching codec breaks ties. Origo copies compatible audio without re-encoding it, including
   AAC and Apple Lossless in MP4 and Opus and Vorbis in WebM.
+- Audio files carry the title, artist and cover. If a format can't add quality or loses some, Origo says so and names a
+  better choice.
 - Origo keeps the original or default language when the site identifies it. Selecting surround prioritises
   a surround track. The default output is stereo for multichannel sources.
 - If a file already is what you asked for, it's kept as it is and not copied.
