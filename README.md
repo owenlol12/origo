@@ -113,8 +113,8 @@ updates and each download must carry Origo's signature. New versions of yt-dlp a
 [PyPI](https://pypi.org), where their authors publish them. Origo checks each one's checksum and tries it before using it,
 and otherwise keeps the one it has.
 
-**The Homebrew build** updates through Homebrew, and respects its pins. Homebrew switches the Applications link to the new version. Starting in 1.2.0, Origo checks
-the new app’s version and signature and opens it in a hidden window with a temporary profile.
+**The Homebrew build** updates through Homebrew, and respects its pins. Homebrew switches the Applications link to the
+new version. Origo checks the new app’s version and signature and opens it in a hidden window with a temporary profile.
 If that launch check fails, Origo restores the previous version through Homebrew and skips automatic
 retries of the failed version. If another copy is running or Homebrew cannot safely isolate the failed
 version, both copies are kept. The check covers in-app updates and runs before restart.
@@ -157,7 +157,8 @@ Settings and history are in `~/Library/Application Support/Origo`.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), and [ROADMAP.md](ROADMAP.md) for ideas. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Bug reports, suggestions and small pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 

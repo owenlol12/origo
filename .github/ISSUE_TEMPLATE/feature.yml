@@ -5,7 +5,7 @@ body:
   - type: textarea
     attributes:
       label: What are you trying to do?
-      description: Describe the task, not only the feature. Check ROADMAP.md first, in case it's already planned.
+      description: Describe the task, not only the feature. Search the existing issues first, in case someone has already asked.
     validations:
       required: true
   - type: textarea

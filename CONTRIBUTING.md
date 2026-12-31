@@ -2,6 +2,8 @@
 
 Bug reports and small, focused pull requests are welcome. For anything big, open an issue first.
 
+Two things are out of scope: a hosted version of Origo, and anything that gets around copy protection.
+
 ## Set up
 
 ```bash
